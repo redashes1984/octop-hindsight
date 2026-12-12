@@ -5,7 +5,7 @@ kind: `hook` · priority 60 · 后端：Hindsight API（默认**官方云**
 功能等价于 Hermes hindsight 插件 2.0.0 的自动记忆线。与 `hindsight-tools`
 共读同一份 `HINDSIGHT_*` 环境变量（共享代码 `hindsight_client.py` 两包各带
 一份，sha256 一致）。
-tested with: **Octop 1.0.3b9+** / **Hindsight API 1.3.2**（自托管实测）与官方云 v1 路由。
+tested with: **Hindsight API 1.3.2 自托管全链实测**（注入/落库/镜像真后端冒烟）；官方云（api.hindsight.ai）仅验证 DNS 与 `/health`，写读路径未实弹（v0.2 补）。加载验证环境：octop-harness 源码 fixture（Octop 1.0.3b9 线上市场真机加载留 v0.2）。
 
 ## 安装（三步）
 
@@ -106,6 +106,11 @@ export HINDSIGHT_API_KEY="<你的组织 key>"       # 2. 云模式；自托管�
 
 | 键 | 默认 | 作用 | 示例 |
 |---|---|---|---|
+| REFLECT_TAGS | （空） | reflect 标签过滤，透传 /reflect body（空=全库推理） | `user,proj` |
+| REFLECT_TAGS_MATCH | `any` | reflect 标签匹配模式 | `all` |
+| ADDITIONAL_BANKS | （空） | 多库扇出：额外读写库列表（逗号分隔保序去重）。tools 写面=尽力而为部分成功（主库失败不短路附加库，与 Hermes「主库失败即止」不同）；auto 线逐库独立重试 | `team,project-x` |
+| RECALL_ADDITIONAL_BANKS | （空） | 只读召回库列表（排写面之后） | `shared-lib` |
+| TIMEOUT | `10.0` | retain/通用请求 read 超时秒数（连接 5s/recall 15s/reflect 90s 链固定） | `30` |
 | MIRROR_BUILTIN_MEMORY | `true` | 内置 memory_save 写入镜像进 bank | `false` |
 | MIRROR_TO_OWN_BANK | `true` | 镜像写 per-agent bank（模板展开） | `false` |
 | RECALL_CRON | `false` | cron 会话是否自动召回 | `true` |
@@ -127,6 +132,24 @@ export HINDSIGHT_API_KEY="<你的组织 key>"       # 2. 云模式；自托管�
 官方云（api.hindsight.ai，Vectorize 运营）**——自动落库意味着对话内容持续进入
 云端记忆库，敏感环境请务必自托管或设 `AUTO_RETAIN=false`。本插件不收集遥测，
 包内零密钥。
+
+## 正式豁免（v0.1.1，星鉴审计 M2）
+
+按 SPEC §4 口径逐项披露，非静默缺失：
+
+| 键 | 豁免理由（取证） |
+|---|---|
+| `trusted_project_dirs` | Hermes 侧用于"受信任目录里的 git 仓库经 `.hindsight/config.toml` 自选 bank"（plugins/hindsight/__init__.py L1821 消费）。Octop 插件配置面=env+按 Agent 表单，`PluginContext` 全 API（octop_harness/plugins/context.py L18-166）无仓库/项目解析点，无消费面 → 概念级豁免。 |
+| `chats` | Hermes 的 per-chat bank 覆盖表（__init__.py L1842：`chats[<id>]` 命中即换 bank）。Octop 插件运行时无 per-chat 配置层（`get_tool_config` 仅 Agent 作用域，plugins/tools.py），等价能力=表单 bank_id 按 Agent 覆盖 + `BANK_ID_TEMPLATE` 按 agent 分库 → 以既有键覆盖场景，键豁免。 |
+| `mode` / `llm_*` / `port_health_grace_timeout` / `idle_timeout` | embedded 形态专属（§4 豁免文句点名），本包恒为 external。 |
+| `timeout` | v0.1.1 已实装为 `HINDSIGHT_TIMEOUT`（Hermes 默认 120s=云慢调用；本包默认 10s 保 §6 定值链语义，云用户调大）。 |
+
+已知代价（m 级披露）：`tags_match=none` 服务端仍全量检索，窗口挤占致命中量缩水；
+`prefetch_waits_for_retain` 只等本地队列（服务端 operation 追踪留 v0.2）；
+镜像线只拦 `memory_save` 工具调用（atom 直写不经 hook 可见面）；子专家显式工具面
+（`memory_retain` 等）不受 `retain_kanban` 门控——Octop tool 注册层无会话可见性，
+平台限制，Hermes 侧对应"worker 拿不到 retain 工具"由部署方在 Agent 工具白名单配置实现。
+401/403 降级为进程级永久闩锁（重启进程恢复）。
 
 ## 范围说明
 
@@ -153,7 +176,7 @@ backed by the Hindsight API (default: **official cloud**
 `https://api.hindsight.ai`; set `HINDSIGHT_API_URL` for self-hosted). Kind
 `hook`, middleware priority 60. Shares the `HINDSIGHT_*` environment surface
 with `hindsight-tools` (identical `hindsight_client.py` in both packages).
-Tested with **Octop 1.0.3b9+** / **Hindsight API 1.3.2**.
+Tested against **Hindsight API 1.3.2 self-hosted, full-chain** (live smoke); the official cloud endpoint is verified for DNS and `/health` only — write/read paths not yet exercised (v0.2). Harness load verified against octop-harness source fixtures.
 
 **Install (3 steps)**: ① `octop plugin install ./dist/hindsight-auto` (or the
 0.1.0 ZIP). ② Configure — cloud: `export HINDSIGHT_API_KEY="<your organisation

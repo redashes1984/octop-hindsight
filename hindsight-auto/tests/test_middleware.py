@@ -31,6 +31,9 @@ _ENV_KEYS = (
     "HINDSIGHT_RECALL_CRON", "HINDSIGHT_RETAIN_CRON", "HINDSIGHT_RETAIN_KANBAN",
     "HINDSIGHT_RECALL_INDICATOR", "HINDSIGHT_RETAIN_INDICATOR", "HINDSIGHT_RETAIN_ASYNC",
     "HINDSIGHT_RECALL_MAX_TOKENS_MODE",
+    "HINDSIGHT_ADDITIONAL_BANKS", "HINDSIGHT_RECALL_ADDITIONAL_BANKS",
+    "HINDSIGHT_REFLECT_TAGS", "HINDSIGHT_REFLECT_TAGS_MATCH", "HINDSIGHT_TIMEOUT",
+    "HINDSIGHT_BANK_ID_TEMPLATE",
 )
 
 
@@ -414,7 +417,7 @@ class TestBuiltinMirror:
         client = FakeClient()
         m = mw(client=client)
         req = SimpleNamespace(
-            tool_call={"name": "memory_save", "args": {"content": "服务器在 CT105", "topic": "infra", "kind": "world"}, "id": "c1"},
+            tool_call={"name": "memory_save", "args": {"content": "服务器在 rack-07", "topic": "infra", "kind": "world"}, "id": "c1"},
             runtime=SimpleNamespace(config={"configurable": {"agent_id": "octop-main"}}),
         )
         calls = []
@@ -431,7 +434,10 @@ class TestBuiltinMirror:
             assert item["context"] == "built-in memory mirror"
             assert "mirror:octop" in item["tags"]
             assert client.retain_banks[0] == "octop-octop-main"  # own_bank 默认 true → 模板展开
-            assert "服务器在 CT105" in item["content"]
+            # n1 全等断言：content = (topic) [args.kind] fact，禁止混入会话分类标记
+            assert item["content"] == "(infra) [world] 服务器在 rack-07"
+            for cls in ("primary", "cron", "subagent"):
+                assert cls not in item["content"]
         finally:
             m._atexit_flush()
 
@@ -601,3 +607,192 @@ class TestDistribution:
     def test_cloud_default(self):
         cfg = HindsightConfig.from_env()
         assert cfg.api_url == "https://api" + ".hindsight.ai"
+
+
+# ---------------------------------------------------------------- v0.1.1 新增
+
+class TestMirrorDiscipline:
+    """minor a：镜像线纳入 cron/子专家会话纪律。"""
+
+    async def test_mirror_skipped_for_cron_session(self):
+        client = FakeClient()
+        m = mw(client=client)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "cron 写的备忘"}, "id": "c"},
+            runtime=SimpleNamespace(config={"configurable": {"thread_id": "cron-daily"}}))
+
+        async def th(r):
+            return SimpleNamespace(content="saved")
+
+        try:
+            await m.awrap_tool_call(req, th)
+            time.sleep(0.2)
+            assert client.retain_batches == []  # retain_cron=false → 镜像禁写
+        finally:
+            m._atexit_flush()
+
+    async def test_mirror_skipped_for_subagent(self):
+        client = FakeClient()
+        m = mw(client=client)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "worker 备忘"}, "id": "c"},
+            runtime=SimpleNamespace(config={"configurable": {"agent_id": "worker-coder"}}))
+
+        async def th(r):
+            return SimpleNamespace(content="saved")
+
+        try:
+            await m.awrap_tool_call(req, th)
+            time.sleep(0.2)
+            assert client.retain_batches == []  # retain_kanban=false → 只读
+        finally:
+            m._atexit_flush()
+
+    async def test_mirror_allowed_for_primary(self):
+        client = FakeClient()
+        m = mw(client=client)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "主会话备忘"}, "id": "c"},
+            runtime=SimpleNamespace(config={"configurable": {"agent_id": "main"}}))
+
+        async def th(r):
+            return SimpleNamespace(content="saved")
+
+        try:
+            await m.awrap_tool_call(req, th)
+            assert wait_batches(client, 1)
+        finally:
+            m._atexit_flush()
+
+
+class TestKnobsV011:
+    async def test_link_budget_include_object(self):
+        """minor d：include 对象形态（服务端 IncludeOptions 契约）。"""
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        cfg = HindsightConfig()
+        cfg.prefetch_method = "link_budget"
+        m = mw(client=client, config=cfg)
+        try:
+            await run_awrap(m, FakeRequest([HumanMessage(content="q")]))
+            assert client.recall_calls[0]["include"] == {"entities": {}}
+        finally:
+            m._atexit_flush()
+
+    async def test_capture_fans_out_write_banks(self):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.additional_banks = ["octop-b"]
+        m = mw(client=client, config=cfg)
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, None)
+            await m.aafter_model({"messages": s}, None)
+            assert wait_batches(client, 2)
+            assert client.retain_banks == ["octop", "octop-b"]  # 写面扇出
+            assert client.retain_batches[0][0]["content"] == client.retain_batches[1][0]["content"]
+        finally:
+            m._atexit_flush()
+
+    def test_session_lru_cap(self):
+        m = mw(client=FakeClient())
+        m._sessions_cap = 8
+        try:
+            for i in range(20):
+                m._turn_counts[f"a|t{i}"] = i
+                m._turn_counts.move_to_end(f"a|t{i}")
+                while len(m._turn_counts) > m._sessions_cap:
+                    k, _ = m._turn_counts.popitem(last=False)
+                    m._buffers.pop(k, None)
+            assert len(m._turn_counts) == 8 and "a|t0" not in m._turn_counts
+        finally:
+            m._atexit_flush()
+
+    async def test_reflect_prefetch_carries_tags(self):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.prefetch_method = "reflect"
+        cfg.reflect_tags = ["user"]
+        m = mw(client=client, config=cfg)
+        try:
+            await run_awrap(m, FakeRequest([HumanMessage(content="q")]))
+            assert client.recall_calls[0]["tags"] == ["user"]
+        finally:
+            m._atexit_flush()
+
+
+class TestHotfixV012:
+    """v0.1.2 热修单：n1 全等 / n2 计账 / n4 驱逐关闭。"""
+
+    async def test_mirror_cron_optin_content_clean(self):
+        """n1 回归位：cron opt-in 时 content 也不得带 [cron] 标记。"""
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.retain_cron = True
+        m = mw(client=client, config=cfg)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "备忘", "topic": "ops", "kind": "world"}, "id": "c"},
+            runtime=SimpleNamespace(config={"configurable": {"thread_id": "cron-daily"}}))
+
+        async def th(r):
+            return SimpleNamespace(content="saved")
+
+        try:
+            await m.awrap_tool_call(req, th)
+            assert wait_batches(client, 1)
+            assert client.retain_batches[0][0]["content"] == "(ops) [world] 备忘"
+            assert "cron" not in client.retain_batches[0][0]["content"]
+        finally:
+            m._atexit_flush()
+
+    async def test_pending_accounting_matches_fanout(self):
+        """n2：扇出 N 库入队计账 = N；writer 完成后归零（消除 drain 提前放行）。"""
+        import threading as _th
+        release = _th.Event()
+        client = FakeClient()
+        base_retain = client.retain_batch
+
+        async def gated(bank, items, *, async_=True):
+            release.wait(5)
+            return await base_retain(bank, items, async_=async_)
+
+        client.retain_batch = gated
+        cfg = HindsightConfig()
+        cfg.additional_banks = ["octop-b", "octop-c"]
+        m = mw(client=client, config=cfg)
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, None)
+            await m.aafter_model({"messages": s}, None)
+            deadline = time.time() + 1.0
+            while client.pending_retains < 3 and time.time() < deadline:
+                time.sleep(0.02)
+            assert client.pending_retains == 3  # writer 被 gate，计账稳定可见
+            release.set()
+            assert wait_batches(client, 3)
+            time.sleep(0.2)
+            assert client.pending_retains == 0  # 扣减侧与入队侧对齐
+            assert client.retain_banks == ["octop", "octop-b", "octop-c"]
+        finally:
+            release.set()
+            m._atexit_flush()
+
+    def test_pool_eviction_closes_client(self):
+        """n4：LRU 溢出驱逐时被逐 client 的 aclose 被调度。"""
+        import hindsight_client as hc
+        closed = []
+        hc.reset_pool_for_tests()  # 也走 aclose 路径（静默）
+        try:
+            orig = hc.HindsightClient.aclose
+
+            def spy(self):
+                closed.append(self.config.api_url)
+                return orig(self)
+
+            hc.HindsightClient.aclose = spy
+            for i in range(hc._POOL_MAX + 3):
+                hc.get_client({"api_url": f"http://evict{i}.example"})
+            assert len(hc._POOL) == hc._POOL_MAX
+            assert len(closed) >= 3  # 溢出部分全部关闭
+        finally:
+            hc.HindsightClient.aclose = orig
+            hc.reset_pool_for_tests()

@@ -108,7 +108,7 @@ async def main():
 
     # ---- 镜像线
     mreq = SimpleNamespace(
-        tool_call={"name": "memory_save", "args": {"content": "冒烟：镜像线写入", "topic": "smoke", "kind": "world"}, "id": "m1"},
+        tool_call={"name": "memory_save", "args": {"content": "冒烟：镜像线写入备注", "topic": "smoke", "kind": "world"}, "id": "m1"},
         runtime=None)
     mw2 = auto_main.HindsightMiddleware(client=client, config=cfg)
 

@@ -28,9 +28,14 @@ except ImportError:  # 独立测试环境兜底
         return None
 
 
+def _raw_config(tool_name: str) -> dict[str, Any]:
+    """当前 Agent 的表单原始值（api_url/bank_id/budget/tags；留空继承 env）。"""
+    return get_tool_config(tool_name) or {}
+
+
 def _config_for(tool_name: str) -> HindsightConfig:
     """合并表单覆盖与环境配置（表单留空字段自动继承 env）。"""
-    return HindsightConfig.from_env(get_tool_config(tool_name) or {})
+    return HindsightConfig.from_env(_raw_config(tool_name))
 
 
 def _json(payload: dict[str, Any]) -> str:
@@ -62,26 +67,30 @@ async def memory_retain(
     if not content or not content.strip():
         return _json({"ok": False, "error": "content is empty"})
     cfg = _config_for("memory_retain")
-    client = get_client()
+    client = get_client(_raw_config("memory_retain"))  # M3：表单 api_url/api_key 决定实例
     merged = list(dict.fromkeys(cfg.retain_tags + parse_tags(tags)))
     metadata = {"source": cfg.retain_source} if cfg.retain_source else None
     scopes = cfg.observation_scopes if cfg.observation_scopes in (
         "per_tag", "combined", "all_combinations", "shared",
     ) else None
-    ok = await client.retain(
-        cfg.bank_id,
-        content=content.strip(),
-        context=(context or "").strip() or None,
-        tags=merged,
-        timestamp=(timestamp or "").strip() or None,
-        occurred_at=(occurred_at or "").strip() or None,
-        metadata=metadata,
-        strategy=cfg.retain_strategy or None,
-        observation_scopes=scopes,
-    )
-    if ok:
-        return _json({"ok": True, "bank": cfg.bank_id, "stored": True})
-    return _json({"ok": False, "error": "memory backend unavailable (degraded)", "bank": cfg.bank_id})
+    banks = cfg.write_banks()  # 多库扇出：主 bank + additional_banks
+    ok_banks = []
+    for bank in banks:
+        if await client.retain(
+            bank,
+            content=content.strip(),
+            context=(context or "").strip() or None,
+            tags=merged,
+            timestamp=(timestamp or "").strip() or None,
+            occurred_at=(occurred_at or "").strip() or None,
+            metadata=metadata,
+            strategy=cfg.retain_strategy or None,
+            observation_scopes=scopes,
+        ):
+            ok_banks.append(bank)
+    if ok_banks:
+        return _json({"ok": True, "banks": ok_banks, "stored": True})
+    return _json({"ok": False, "error": "memory backend unavailable (degraded)", "banks": banks})
 
 
 async def memory_recall(query: str, limit: int = 10, tags: list[str] | None = None, budget: str | None = None) -> str:
@@ -99,22 +108,36 @@ async def memory_recall(query: str, limit: int = 10, tags: list[str] | None = No
     if not query or not query.strip():
         return _json({"ok": False, "error": "query is empty", "results": []})
     cfg = _config_for("memory_recall")
-    client = get_client()
+    client = get_client(_raw_config("memory_recall"))
     try:
         n = max(1, min(int(limit), 50))
     except (TypeError, ValueError):
         n = 10
-    results = await client.recall(
-        cfg.bank_id,
-        query.strip(),
-        budget=(budget or "").strip() or cfg.budget,
-        max_tokens=cfg.recall_max_tokens,
-        tags=parse_tags(tags) or (cfg.recall_tags or None),
-        tags_match=cfg.recall_tags_match,
-        min_scores=cfg.recall_min_scores,
-        types=cfg.recall_types or None,
-    )
-    if results is None:
+    eff_budget = (budget or "").strip() or cfg.budget
+    eff_tags = parse_tags(tags) or (cfg.recall_tags or None)
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    any_ok = False
+    for bank in cfg.read_banks():  # 多库扇出：写面库 + 只读召回库（保序）
+        part = await client.recall(
+            bank,
+            query.strip(),
+            budget=eff_budget,
+            max_tokens=cfg.recall_max_tokens,
+            tags=eff_tags,
+            tags_match=cfg.recall_tags_match,
+            min_scores=cfg.recall_min_scores,
+            types=cfg.recall_types or None,
+        )
+        if part is None:
+            continue
+        any_ok = True
+        for r in part:
+            text = str(r.get("text") or "")
+            if text and text not in seen:  # 跨库按文本去重（Hermes _dedupe 同语义）
+                seen.add(text)
+                results.append(r)
+    if not any_ok:
         return _json({"ok": False, "error": "memory backend unavailable (degraded)", "results": []})
     # 客户端排除标签：带任一排除标签的记忆从结果剔除（留库不删）
     if cfg.recall_exclude_tags:
@@ -128,7 +151,7 @@ async def memory_recall(query: str, limit: int = 10, tags: list[str] | None = No
             "tags": r.get("tags") or [],
             "type": r.get("type"),
         })
-    return _json({"ok": True, "bank": cfg.bank_id, "budget": cfg.budget, "results": out})
+    return _json({"ok": True, "banks": cfg.read_banks(), "budget": eff_budget, "results": out})
 
 
 async def memory_reflect(query: str, context_budget: int | None = None, audit: bool = False) -> str:
@@ -145,21 +168,24 @@ async def memory_reflect(query: str, context_budget: int | None = None, audit: b
     if not query or not query.strip():
         return _json({"ok": False, "error": "query is empty"})
     cfg = _config_for("memory_reflect")
-    client = get_client()
+    client = get_client(_raw_config("memory_reflect"))
     try:
         cb = int(context_budget) if context_budget else cfg.recall_max_tokens
     except (TypeError, ValueError):
         cb = cfg.recall_max_tokens
+    eff_budget = cfg.reflect_budget or cfg.budget
     text = await client.reflect(
         cfg.bank_id, query.strip(),
-        budget=cfg.reflect_budget or cfg.budget, max_tokens=cb,
+        budget=eff_budget, max_tokens=cb,
+        tags=cfg.reflect_tags or None, tags_match=cfg.reflect_tags_match,
     )
     if not text:
         return _json({"ok": False, "error": "no relevant memories (backend degraded or empty)", "text": ""})
     payload: dict[str, Any] = {"ok": True, "bank": cfg.bank_id, "text": text}
     if audit:
-        # reflect 响应里的非 text 字段（usage/trace 等）随审计一并回传
-        payload["raw"] = text if text.lstrip().startswith("{") else None
+        # m7：v1.3.2 /reflect 响应仅 {text}；审计=回显本次调用参数
+        payload["audit"] = {"bank": cfg.bank_id, "budget": eff_budget, "max_tokens": cb,
+                            "tags": cfg.reflect_tags, "tags_match": cfg.reflect_tags_match}
     return _json(payload)
 
 
@@ -177,10 +203,14 @@ async def memory_pages_list(query: str | None = None, limit: int = 10) -> str:
         JSON: {"ok": true, "pages": [{"name","id","tags","description"}, ...]}.
     """
     cfg = _config_for("memory_pages_list")
-    client = get_client()
+    client = get_client(_raw_config("memory_pages_list"))
+    try:
+        want = max(1, min(int(limit), 20))
+    except (TypeError, ValueError):
+        want = 5
     pages: list[dict[str, Any]] = []
     if query and query.strip():
-        results = await client.pages_search(cfg.bank_id, query.strip(), limit=min(max(int(limit), 1), 20))
+        results = await client.pages_search(cfg.bank_id, query.strip(), limit=want)
         if results is None:
             return _json({"ok": False, "error": "memory backend unavailable", "pages": []})
         for p in results:
@@ -199,7 +229,7 @@ async def memory_pages_list(query: str | None = None, limit: int = 10) -> str:
                 _walk(nd.get("children") or [])
 
         _walk(roots)
-        pages = pages[: max(int(limit), 1)]
+        pages = pages[:want]
     return _json({"ok": True, "bank": cfg.bank_id, "pages": pages})
 
 
@@ -217,10 +247,10 @@ async def memory_page_create(title: str, content: str, tags: list[str] | None = 
     Returns:
         JSON: {"ok": true, "page_id": ...} / {"ok": false, ...}.
     """
-    if not title.strip() or not content.strip():
+    if not str(title or "").strip() or not str(content or "").strip():
         return _json({"ok": False, "error": "title and content are required"})
     cfg = _config_for("memory_page_create")
-    client = get_client()
+    client = get_client(_raw_config("memory_page_create"))
     data = await client.page_create(
         cfg.bank_id, name=title.strip(), source_query=content.strip(), tags=parse_tags(tags) or None
     )
@@ -237,7 +267,7 @@ async def memory_bank_stats() -> str:
         JSON: {"ok": true, "stats": {...}} — 最小可见性集，对应 Hermes dashboard 侧.
     """
     cfg = _config_for("memory_bank_stats")
-    client = get_client()
+    client = get_client(_raw_config("memory_bank_stats"))
     data = await client.stats(cfg.bank_id)
     if data is None:
         return _json({"ok": False, "error": "memory backend unavailable"})

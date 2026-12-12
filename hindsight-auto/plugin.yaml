@@ -1,11 +1,7 @@
 id: hindsight-auto
-version: 0.1.0
-name:
-  en: Hindsight Auto Memory
-  zh: 自动长期记忆
-description:
-  en: "Automatic per-turn long-term memory for Octop agents: recall injection before the model call, batched capture after, built-in memory mirroring — Hindsight API (official cloud by default, self-hosted via HINDSIGHT_API_URL)."
-  zh: "Octop 每轮自动长期记忆：模型调用前召回注入、调用后攒批落库、内置记忆镜像——Hindsight 后端（默认官方云，自托管设 HINDSIGHT_API_URL）。"
+version: 0.1.2
+name: 自动长期记忆
+description: "Automatic per-turn long-term memory for Octop agents: recall injection before the model call, batched capture after, built-in memory mirroring — Hindsight API (official cloud by default, self-hosted via HINDSIGHT_API_URL). Bilingual docs in README."
 kind: hook
 entry: main.py
 icon: "🧠"

@@ -1,11 +1,7 @@
 id: hindsight-tools
-version: 0.1.0
-name:
-  en: Hindsight Tools
-  zh: 记忆工具
-description:
-  en: "Explicit long-term memory tools for Octop agents, backed by the Hindsight API (official cloud by default, self-hosted via HINDSIGHT_API_URL): retain / recall / reflect / pages / stats."
-  zh: "Octop 显式长期记忆工具（Hindsight 后端，默认官方云，自托管设 HINDSIGHT_API_URL）：写入/召回/合成/页面/统计。"
+version: 0.1.2
+name: 记忆工具
+description: "Explicit long-term memory tools for Octop agents backed by the Hindsight API (official cloud by default, self-hosted via HINDSIGHT_API_URL): retain / recall / reflect / pages / stats. Bilingual docs in README."
 kind: tool
 entry: main.py
 icon: "🧠"

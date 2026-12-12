@@ -55,8 +55,8 @@ _STOP = object()  # writer 队列哨兵
 _MEMO_CAP = 64          # 注入 memo 上限（turn 内去重 + 预取缓存）
 _MAX_BATCH_ITEMS = 32   # 单次批量 retain 的条目上限
 _IMAGE_PLACEHOLDER = "<image>"  # 注入前清洗的多模态占位符
-# prefetch_method → recall include 选项：link_budget 要回链预算相关上下文
-_INCLUDE_BY_METHOD = {"link_budget": {"entities": True}, "paginated": {}}
+# prefetch_method → recall include 选项；entities 值必须是对象（IncludeOptions 契约，v0.1.1 修 422）
+_INCLUDE_BY_METHOD = {"link_budget": {"entities": {}}, "paginated": {}}
 
 
 def _extract_messages(state: Any) -> list[BaseMessage]:
@@ -152,8 +152,9 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         self._client = client if client is not None else get_client()
         self._config = config or getattr(self._client, "config", None) or HindsightConfig.from_env()
         self._cursors: dict[int, int] = {}  # 线程 id → before_model 消息数快照
-        self._turn_counts: dict[str, int] = {}
-        self._buffers: dict[str, list[str]] = {}
+        self._turn_counts: OrderedDict[str, int] = OrderedDict()  # m5：LRU 上限
+        self._buffers: OrderedDict[str, list[str]] = OrderedDict()
+        self._sessions_cap = 2048
         self._prefetched: set[str] = set()  # 已后台预取的查询 key（recall_sync=false）
         self._memo: OrderedDict[str, str] = OrderedDict()  # 查询 key → 注入块
         self._state_lock = threading.Lock()
@@ -232,13 +233,19 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         if not fact:
             return
         topic = str(args.get("topic") or "").strip()
-        kind = str(args.get("kind") or "").strip()
-        # mirror_to_own_bank=true → 各 agent 自己的 bank（模板展开 {agent_id}）
+        fact_kind = str(args.get("kind") or "").strip()  # n1：args.kind，勿与会话分类同名
+        # 会话纪律（§4.5）：镜像写入与 retain 同闸——cron 会话看 retain_cron、
+        # 子专家看 retain_kanban（Hermes 语义：retain_kanban 统辖 built-in mirror）
         configurable = _get_configurable(getattr(request, "runtime", None))
+        mirror_kind = _classify_session(configurable)
+        if mirror_kind == "cron" and not cfg.retain_cron:
+            return
+        if mirror_kind == "subagent" and not cfg.retain_kanban:
+            return
         agent_id = str(configurable.get("agent_id") or "default")
         bank = self._client.bank_for_agent(agent_id) if cfg.mirror_to_own_bank else cfg.bank_id
         tags = list(dict.fromkeys(["mirror:octop"] + cfg.retain_tags))
-        body = f"[{kind}] {fact}" if kind else fact
+        body = f"[{fact_kind}] {fact}" if fact_kind else fact  # n1：只带 args.kind
         if topic:
             body = f"({topic}) {body}"
         self._enqueue({
@@ -322,7 +329,11 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         cfg = self._config
         method = cfg.prefetch_method
         if method == "reflect":
-            text = await self._client.reflect(cfg.bank_id, query, budget=cfg.reflect_budget or cfg.budget)
+            text = await self._client.reflect(
+                cfg.bank_id, query,
+                budget=cfg.reflect_budget or cfg.budget,
+                tags=cfg.reflect_tags or None, tags_match=cfg.reflect_tags_match,
+            )
             if not text:
                 return "", 0
             return self._render_block([{"text": text, "type": "reflect"}]), 1
@@ -437,7 +448,12 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         with self._state_lock:
             self._turn_counts[key] = self._turn_counts.get(key, 0) + 1
             count = self._turn_counts[key]
+            self._turn_counts.move_to_end(key)
             self._buffers.setdefault(key, []).append(pair)
+            self._buffers.move_to_end(key)
+            while len(self._turn_counts) > self._sessions_cap:  # 长驻 gateway 防泄漏
+                old_key, _ = self._turn_counts.popitem(last=False)
+                self._buffers.pop(old_key, None)
             due = count % max(1, int(cfg.retain_every_n)) == 0
             batch = self._buffers.pop(key, []) if due else None
         if batch:
@@ -517,7 +533,9 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
                 logger.warning("hindsight-auto: writer closed, dropping retain item")
                 return
             self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
-            self._client.pending_retains = getattr(self._client, "pending_retains", 0) + 1
+            # n2：无显式 bank 的转写条目 flush 时扇出 write_banks，入队按库数计账
+            fanout = len(self._config.write_banks()) if not item.get("bank") else 1
+            self._client.pending_retains = getattr(self._client, "pending_retains", 0) + fanout
             if indicator:
                 logger.info("👁 %s", indicator)
         except Exception:
@@ -587,14 +605,17 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _flush_items(self, batch: list[dict[str, Any]]) -> None:
-        """按 bank 分组批量 retain；整批失败 1s 后重试 1 次；仍败 WARN 丢弃。
+        """按 bank 分组批量 retain；整批失败 1s 后重试 1 次；仍败 WARN 丢弃（逐库尽力而为）。
 
         每完成一组扣减 pending_retains（prefetch_waits_for_retain 的计账）。
         """
         by_bank: dict[str, list[dict[str, Any]]] = {}
         for item in batch:
-            bank = item.pop("bank", None) or self._config.bank_id
-            by_bank.setdefault(bank, []).append(item)
+            # 显式 bank（镜像线模板展开）单点投递；转写条目扇出写面列表
+            explicit = item.pop("bank", None)
+            banks = [explicit] if explicit else self._config.write_banks()
+            for bank in banks:
+                by_bank.setdefault(bank, []).append(item)
         for bank, items in by_bank.items():
             ok = await self._flush_group(bank, items)
             if not ok:

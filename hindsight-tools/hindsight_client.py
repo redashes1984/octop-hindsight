@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -232,6 +233,14 @@ class HindsightConfig:
     retain_source: str = ""
     retain_tags: list[str] = field(default_factory=lambda: parse_tags(DEFAULT_RETAIN_TAGS))
     observation_scopes: str = DEFAULT_OBSERVATION_SCOPES
+    # 通用请求超时（HINDSIGHT_TIMEOUT，秒；作用于连接池默认 read 超时=retain 面）
+    timeout: float = 10.0
+    # reflect 专用过滤（§4.1 memory_reflect 透传 /reflect body）
+    reflect_tags: list[str] = field(default_factory=list)
+    reflect_tags_match: str = DEFAULT_RECALL_TAGS_MATCH
+    # 多库扇出（§4.1/Hermes additional_banks）：写读遍历的 bank 列表
+    additional_banks: list[str] = field(default_factory=list)
+    recall_additional_banks: list[str] = field(default_factory=list)
     # 镜像线（§4.4）
     mirror_builtin_memory: bool = True
     mirror_to_own_bank: bool = True
@@ -245,6 +254,19 @@ class HindsightConfig:
     # 页面工具（§4.1）
     page_tools: bool = True
     page_create_tool: bool = False
+
+    def write_banks(self) -> list[str]:
+        """写面 bank 列表 = 主 bank + additional_banks（去重保序）。
+
+        n3 语义注记：tools 侧扇出为尽力而为——主库失败不短路附加库，
+        部分成功即 ok:true（与 Hermes「主库失败即止」不同，特此披露）；
+        auto 线 flush 逐库重试/丢弃互不影响。
+        """
+        return list(dict.fromkeys([self.bank_id] + self.additional_banks))
+
+    def read_banks(self) -> list[str]:
+        """读面 bank 列表 = 写面 + recall_additional_banks（只读库排最后）。"""
+        return list(dict.fromkeys(self.write_banks() + self.recall_additional_banks))
 
     @classmethod
     def from_env(cls, overrides: dict[str, Any] | None = None) -> "HindsightConfig":
@@ -311,6 +333,12 @@ class HindsightConfig:
             retain_source=env_str("RETAIN_SOURCE", ""),
             retain_tags=parse_tags(retain_tags_raw),
             observation_scopes=scopes,
+            timeout=env_float("TIMEOUT", 10.0),
+            reflect_tags=parse_tags(env_str("REFLECT_TAGS", "")),
+            reflect_tags_match=(lambda v: v if v in VALID_TAGS_MATCH else DEFAULT_RECALL_TAGS_MATCH)(
+                env_str("REFLECT_TAGS_MATCH", DEFAULT_RECALL_TAGS_MATCH)),
+            additional_banks=parse_tags(env_str("ADDITIONAL_BANKS", "")),
+            recall_additional_banks=parse_tags(env_str("RECALL_ADDITIONAL_BANKS", "")),
             mirror_builtin_memory=env_bool("MIRROR_BUILTIN_MEMORY", True),
             mirror_to_own_bank=env_bool("MIRROR_TO_OWN_BANK", True),
             recall_cron=env_bool("RECALL_CRON", False),
@@ -351,9 +379,20 @@ class HindsightClient:
 
     # ------------------------------------------------------------ 底层
 
-    def _client(self) -> httpx.AsyncClient:
-        loop_key = id(asyncio.get_running_loop())
+    def _evict(self, loop_key) -> None:
+        """驱逐指定键的客户端（死 loop / 坏 loop 自愈，m4）。"""
         with self._lock:
+            self._clients.pop(loop_key, None)
+
+    def _client(self) -> tuple[httpx.AsyncClient, tuple]:
+        loop = asyncio.get_running_loop()
+        loop_key = (id(loop), loop)
+        with self._lock:
+            if loop.is_closed():
+                raise RuntimeError("event loop is closed")
+            # loop id 复用防线：清掉已关闭 loop 的旧客户端条目
+            for k in [k for k in self._clients if k[1] is not loop and k[1].is_closed()]:
+                self._clients.pop(k, None)
             client = self._clients.get(loop_key)
             if client is None or client.is_closed:
                 headers = {"content-type": "application/json"}
@@ -361,12 +400,13 @@ class HindsightClient:
                     headers["authorization"] = f"Bearer {self.config.api_key}"
                 client = httpx.AsyncClient(
                     base_url=self.config.api_url,
-                    timeout=httpx.Timeout(TIMEOUT_RETAIN, connect=TIMEOUT_CONNECT, pool=TIMEOUT_CONNECT),
+                    timeout=httpx.Timeout(self.config.timeout or TIMEOUT_RETAIN,
+                                          connect=TIMEOUT_CONNECT, pool=TIMEOUT_CONNECT),
                     headers=headers,
                     transport=self._transport,
                 )
                 self._clients[loop_key] = client
-            return client
+            return client, loop_key
 
     async def _request(
         self,
@@ -381,10 +421,10 @@ class HindsightClient:
         """401/403→降级；429→退避重试；其余故障→WARN+None。永不抛。"""
         if self._degraded:
             return None
-        client = self._client()
         attempt = 0
         while True:
             try:
+                client, loop_key = self._client()
                 resp = await client.request(
                     method,
                     path,
@@ -392,7 +432,9 @@ class HindsightClient:
                     params=params,
                     timeout=httpx.Timeout(read_timeout, connect=TIMEOUT_CONNECT, pool=TIMEOUT_CONNECT),
                 )
-            except (httpx.HTTPError, OSError) as exc:
+            except (httpx.HTTPError, OSError, RuntimeError) as exc:
+                # RuntimeError：loop id 复用取回死 loop 的客户端（m4）→ 驱逐该键
+                self._evict(loop_key)
                 logger.warning("hindsight: %s %s failed: %s", method, path, exc)
                 return None
             if resp.status_code in (401, 403):
@@ -466,7 +508,8 @@ class HindsightClient:
             return True
         payload = {"items": [{k: v for k, v in it.items() if v not in (None, "", [])} for it in items], "async": async_}
         data = await self._request(
-            "POST", self._bank_path(bank_id, "memories"), body=payload, read_timeout=TIMEOUT_RETAIN
+            "POST", self._bank_path(bank_id, "memories"), body=payload,
+            read_timeout=self.config.timeout or TIMEOUT_RETAIN,
         )
         return isinstance(data, dict) and bool(data.get("success", True))
 
@@ -582,22 +625,50 @@ class HindsightClient:
                 pass
 
 
-# ---------------------------------------------------------------- 单例
+# ---------------------------------------------------------------- 实例池
+# M3（星鉴审计）：工具 config_fields 的 api_url/api_key 必须改变真实请求端点，
+# 故按 (api_url, api_key) 键控多实例（LRU 上限 16），留空继承 env。
 
-_INSTANCE: HindsightClient | None = None
-_INSTANCE_LOCK = threading.Lock()
+_POOL: "OrderedDict[tuple[str, str], HindsightClient]" = OrderedDict()
+_POOL_LOCK = threading.Lock()
+_POOL_MAX = 16
 
 
 def get_client(overrides: dict[str, Any] | None = None, *, transport: httpx.AsyncBaseTransport | None = None) -> HindsightClient:
-    """进程级客户端单例（连接池/降级状态共享）；*overrides* 仅首次构造生效。"""
-    global _INSTANCE
-    with _INSTANCE_LOCK:
-        if _INSTANCE is None:
-            _INSTANCE = HindsightClient(HindsightConfig.from_env(overrides), transport=transport)
-        return _INSTANCE
+    """返回与解析后 (api_url, api_key) 匹配的客户端实例（池内 LRU 复用）。"""
+    cfg = HindsightConfig.from_env(overrides)
+    key = (cfg.api_url, cfg.api_key)
+    with _POOL_LOCK:
+        client = _POOL.get(key)
+        if client is None:
+            client = HindsightClient(cfg, transport=transport)
+            _POOL[key] = client
+            _POOL.move_to_end(key)
+            while len(_POOL) > _POOL_MAX:
+                _evicted_key, _evicted = _POOL.popitem(last=False)
+                _close_quietly(_evicted)
+        else:
+            _POOL.move_to_end(key)
+        return client
 
 
-def reset_client_for_tests() -> None:
-    global _INSTANCE
-    with _INSTANCE_LOCK:
-        _INSTANCE = None
+def _close_quietly(client: "HindsightClient") -> None:
+    """n4：LRU 驱逐的客户端静默关闭（有 loop 排任务，无 loop 起临时 loop；全静默）。"""
+    try:
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(client.aclose())
+        task.add_done_callback(lambda t: t.exception())  # 消费异常，防 pending 告警
+    except RuntimeError:
+        try:
+            asyncio.run(client.aclose())
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def reset_pool_for_tests() -> None:
+    with _POOL_LOCK:
+        for client in _POOL.values():
+            _close_quietly(client)
+        _POOL.clear()

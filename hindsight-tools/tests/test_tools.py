@@ -21,6 +21,9 @@ _ENV_KEYS = (
     "HINDSIGHT_RECALL_TAGS", "HINDSIGHT_RECALL_TAGS_MATCH", "HINDSIGHT_RECALL_EXCLUDE_TAGS",
     "HINDSIGHT_RECALL_MIN_SCORES", "HINDSIGHT_RECALL_TYPES", "HINDSIGHT_RETAIN_STRATEGY",
     "HINDSIGHT_RETAIN_OBSERVATION_SCOPES",
+    "HINDSIGHT_TIMEOUT", "HINDSIGHT_REFLECT_TAGS", "HINDSIGHT_REFLECT_TAGS_MATCH",
+    "HINDSIGHT_ADDITIONAL_BANKS", "HINDSIGHT_RECALL_ADDITIONAL_BANKS",
+    "HINDSIGHT_BANK_ID_TEMPLATE", "HINDSIGHT_API_URL",
 )
 
 
@@ -302,3 +305,97 @@ class TestDistribution:
     def test_cloud_default(self):
         cfg = HindsightConfig.from_env()
         assert cfg.api_url == "https://api" + ".hindsight.ai"
+
+
+# ---------------------------------------------------------------- v0.1.1 新增
+
+from hindsight_client import get_client as pool_get_client, reset_pool_for_tests  # noqa: E402
+
+
+class TestKeySurfaceV011:
+    """M2/M3：多库扇出、reflect_tags 透传、表单 api_url 真实生效、timeout 键。"""
+
+    async def test_form_api_url_changes_request_host(self, monkeypatch):
+        """M3 点名断言：config_fields 的 api_url 改变实际请求 host。"""
+        urls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            urls.append(str(request.url))
+            return httpx.Response(200, json={"success": True})
+
+        form = {"api_url": "http://form.example"}
+        client = HindsightClient(HindsightConfig.from_env(form), transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(plugin_main, "get_tool_config", lambda name: dict(form))
+        monkeypatch.setattr(plugin_main, "get_client", lambda overrides=None, **kw: HindsightClient(
+            HindsightConfig.from_env(overrides), transport=httpx.MockTransport(handler)))
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] is True
+        assert urls[0].startswith("http://form.example/v1/default/banks/octop/memories")
+
+    def test_pool_keyed_by_api_url_lru(self):
+        """客户端池按 (api_url, api_key) 键控复用，LRU 上限 16。"""
+        reset_pool_for_tests()
+        try:
+            a = pool_get_client({"api_url": "http://one.example"})
+            b = pool_get_client({"api_url": "http://two.example"})
+            c = pool_get_client({"api_url": "http://one.example"})
+            assert a is c and a is not b
+            assert a.config.api_url == "http://one.example"
+            for i in range(20):
+                pool_get_client({"api_url": f"http://k{i}.example"})
+            from hindsight_client import _POOL
+            assert len(_POOL) <= 16
+        finally:
+            reset_pool_for_tests()
+
+    async def test_retain_fans_out_write_banks(self, wired, monkeypatch):
+        _, captured, _ = wired
+        monkeypatch.setenv("HINDSIGHT_ADDITIONAL_BANKS", "octop-b,octop")  # 去重：octop 重复项并掉
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] is True
+        assert out["banks"] == ["octop", "octop-b"]
+        paths = [p for p, _ in captured]
+        assert paths == ["/v1/default/banks/octop/memories", "/v1/default/banks/octop-b/memories"]
+
+    async def test_recall_merges_read_banks_dedupe(self, wired, monkeypatch):
+        _, captured, responses = wired
+        monkeypatch.setenv("HINDSIGHT_ADDITIONAL_BANKS", "octop-b")
+        monkeypatch.setenv("HINDSIGHT_RECALL_ADDITIONAL_BANKS", "octop-c")
+        responses.extend([
+            httpx.Response(200, json={"results": [{"text": "共享事实", "tags": []}, {"text": "A库", "tags": []}]}),
+            httpx.Response(200, json={"results": [{"text": "共享事实", "tags": []}]}),
+            httpx.Response(200, json={"results": [{"text": "C库", "tags": []}]}),
+        ])
+        out = json.loads(await plugin_main.memory_recall("q", limit=10))
+        assert out["ok"] is True
+        texts = [r["text"] for r in out["results"]]
+        assert texts == ["共享事实", "A库", "C库"]  # 跨库保序去重
+        assert [p for p, _ in captured] == [
+            "/v1/default/banks/octop/memories/recall",
+            "/v1/default/banks/octop-b/memories/recall",
+            "/v1/default/banks/octop-c/memories/recall",
+        ]
+
+    async def test_reflect_tags_passthrough(self, wired, monkeypatch):
+        _, captured, responses = wired
+        monkeypatch.setenv("HINDSIGHT_REFLECT_TAGS", "user,proj")
+        monkeypatch.setenv("HINDSIGHT_REFLECT_TAGS_MATCH", "all")
+        responses.append(httpx.Response(200, json={"text": "ok"}))
+        out = json.loads(await plugin_main.memory_reflect("q", audit=True))
+        _, body = captured[0]
+        assert body["tags"] == ["user", "proj"] and body["tags_match"] == "all"
+        assert out["audit"]["tags"] == ["user", "proj"]  # m7：审计=调用参数回显
+
+    def test_timeout_key_wired(self, monkeypatch):
+        monkeypatch.setenv("HINDSIGHT_TIMEOUT", "30")
+        cfg = HindsightConfig.from_env()
+        assert cfg.timeout == 30.0
+        client = HindsightClient(cfg)
+        assert client.config.timeout == 30.0
+
+    async def test_recall_budget_echo_effective(self, wired):
+        """m6：回显 per-call budget 生效值。"""
+        _, _, responses = wired
+        responses.append(httpx.Response(200, json={"results": []}))
+        out = json.loads(await plugin_main.memory_recall("q", budget="high"))
+        assert out["budget"] == "high"
