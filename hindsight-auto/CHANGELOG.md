@@ -1,5 +1,7 @@
 # Changelog
 
+> **v0.1.3 = 初始公开发布版（Initial public release）**——此前 0.1.0–0.1.2 为开发期内部迭代，未发布，相关 tag 已删除；下列条目保留作审计链记录。
+
 ## 0.1.3 — 真机安装热修 / installer hotfix（CT111 Octop 1.0.3b9 断点 3）
 
 - 根因：官方 loader 以包形态加载 entry（loader.py L61-85：`__package__` 指向插件
