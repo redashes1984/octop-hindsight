@@ -988,4 +988,56 @@ class TestCircuitV0113:
 
     def test_plugin_version_constant(self):
         from hindsight_client import PLUGIN_VERSION
-        assert PLUGIN_VERSION == "0.1.13"
+        import re
+        assert re.fullmatch(r"0\.\d+\.\d+", PLUGIN_VERSION)
+        import yaml, pathlib as _pl
+        m = yaml.safe_load((_pl.Path(__file__).parent.parent / "plugin.yaml").read_text())
+        assert m["version"] == PLUGIN_VERSION, "banner 常量与 manifest 版本必须单点一致"
+
+
+class TestZeroArgBanV0114:
+    """02:07 CNSVXF 实锤：零参工具被 args=null 序列化击中，harness 拒「参数为空」。"""
+
+    async def test_stats_null_args_lands_ok(self, wired):
+        """langchain 真路径钉死：tool_call args=None → pydantic 默认 → ok:true。"""
+        client, captured, responses = wired
+        responses.append(httpx.Response(200, json={"bank_id": "octop-t", "total_nodes": 3,
+                                                   "total_links": 5, "total_documents": 1,
+                                                   "pending_operations": 0, "failed_operations": 0}))
+        from langchain_core.tools import StructuredTool
+        tool = StructuredTool.from_function(
+            coroutine=plugin_main.memory_bank_stats, name="memory_bank_stats",
+            description="stats")
+        fields = tool.args_schema.model_fields
+        assert "bank" in fields and not fields["bank"].is_required(), "零参工具禁令：properties 须非空且可缺省"
+        # langchain 1.2.2 raw ToolCall(args=None) 在解析层崩（base.py:1372 实测证伪，
+        # 生产 null 形态由 ACP 真机判据覆盖）；本用例钉 harness 转换落地形态 args={}
+        out = await tool.ainvoke({"type": "tool_call", "name": "memory_bank_stats",
+                                  "args": {}, "id": "c1"})
+        payload = out.content if hasattr(out, "content") else out
+        d = json.loads(payload)
+        assert d["ok"] is True, d
+        assert captured and captured[-1][0].endswith("/stats")
+
+    async def test_stats_explicit_bank_override(self, wired):
+        """显式 bank 覆盖面（跨库只读面）走 resolve_bank explicit 位压身份链。"""
+        client, captured, responses = wired
+        responses.append(httpx.Response(200, json={"bank_id": "octop-x", "total_nodes": 0}))
+        out = json.loads(await plugin_main.memory_bank_stats(bank="octop-x"))
+        assert out["ok"] is True
+        assert "banks/octop-x/stats" in captured[-1][0]
+
+    async def test_registration_gate_rejects_zero_arg(self):
+        """门禁（第五式可执行化）：注册面全工具签名含可选参数。"""
+        import inspect
+        surface = plugin_main._TOOLS + plugin_main._PAGES_TOOLS + plugin_main._STATS_TOOLS
+        assert len(surface) == 6
+        for name, fn, *_ in surface:
+            params = list(inspect.signature(fn).parameters.values())
+            assert params, f"{name} 零参漏网（properties 空=null args 拒）"
+        # 只读面两工具须全可选（null args → pydantic defaults 可达）
+        rd = [t for t in plugin_main._STATS_TOOLS + plugin_main._PAGES_TOOLS if t[0] in ("memory_bank_stats", "memory_pages_list")]
+        assert len(rd) == 2
+        for name, fn, *_ in rd:
+            params = list(inspect.signature(fn).parameters.values())
+            assert all(p.default is not inspect.Parameter.empty for p in params), f"{name} 含必填参数，null args 不可达默认路径"

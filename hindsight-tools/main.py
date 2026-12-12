@@ -271,7 +271,8 @@ async def memory_reflect(query: str, context_budget: int | None = None, audit: b
 
 # ------------------------------------------------------------------ 页面工具
 
-async def memory_pages_list(query: str | None = None, limit: int = 10) -> str:
+async def memory_pages_list(query: str | None = None, limit: int = 10,
+                          bank: str | None = None) -> str:
     """List Hindsight pages (documents the server writes from memory).
 
     Args:
@@ -284,13 +285,15 @@ async def memory_pages_list(query: str | None = None, limit: int = 10) -> str:
     """
     cfg = _config_for("memory_pages_list")
     client = get_client(_raw_config("memory_pages_list"))
+    _raw = _raw_config("memory_pages_list")
+    _bk = (bank or "").strip() or _raw.get("bank_id")
     try:
         want = max(1, min(int(limit), 20))
     except (TypeError, ValueError):
         want = 5
     pages: list[dict[str, Any]] = []
     if query and query.strip():
-        bank = cfg.resolve_bank(_current_agent_id(), _raw_config("memory_pages_list").get("bank_id"), agent_name=_current_agent_name() or cfg.agent_name, agent_code=_current_agent_code() or cfg.agent_code)
+        bank = cfg.resolve_bank(_current_agent_id(), _bk, agent_name=_current_agent_name() or cfg.agent_name, agent_code=_current_agent_code() or cfg.agent_code)
         results = await client.pages_search(bank, query.strip(), limit=want)
         if results is None:
             return _json({"ok": False, "error": "memory backend unavailable", "pages": []})
@@ -298,7 +301,7 @@ async def memory_pages_list(query: str | None = None, limit: int = 10) -> str:
             pages.append({"name": p.get("name"), "id": p.get("id") or p.get("page_id"),
                           "snippet": (p.get("snippet") or "")[:200], "tags": p.get("tags") or []})
     else:
-        roots = await client.pages_tree(cfg.resolve_bank(_current_agent_id(), _raw_config("memory_pages_list").get("bank_id"), agent_name=_current_agent_name() or cfg.agent_name, agent_code=_current_agent_code() or cfg.agent_code))
+        roots = await client.pages_tree(cfg.resolve_bank(_current_agent_id(), _bk, agent_name=_current_agent_name() or cfg.agent_name, agent_code=_current_agent_code() or cfg.agent_code))
         if roots is None:
             return _json({"ok": False, "error": "memory backend unavailable", "pages": []})
 
@@ -342,15 +345,21 @@ async def memory_page_create(title: str, content: str, tags: list[str] | None = 
     return _json({"ok": False, "error": "page creation failed (backend unavailable)"})
 
 
-async def memory_bank_stats() -> str:
+async def memory_bank_stats(bank: str | None = None) -> str:
     """Report Hindsight bank size/activity stats (nodes, links, pending ops).
 
+    Args:
+        bank: 可选，显式 bank id（跨库只读面，v0.1.14：零参工具=模型序列化
+              随机性陷阱——null args 需 pydantic 默认路径有落点）。留空=按
+              身份链解析。
     Returns:
         JSON: {"ok": true, "stats": {...}} — 最小可见性集，对应 Hermes dashboard 侧.
     """
     cfg = _config_for("memory_bank_stats")
     client = get_client(_raw_config("memory_bank_stats"))
-    data = await client.stats(cfg.resolve_bank(_current_agent_id(), _raw_config("memory_bank_stats").get("bank_id"), agent_name=_current_agent_name() or cfg.agent_name, agent_code=_current_agent_code() or cfg.agent_code))
+    _raw = _raw_config("memory_bank_stats")
+    _bk = (bank or "").strip() or _raw.get("bank_id")
+    data = await client.stats(cfg.resolve_bank(_current_agent_id(), _bk, agent_name=_current_agent_name() or cfg.agent_name, agent_code=_current_agent_code() or cfg.agent_code))
     if data is None:
         return _json(_degraded_payload(client))
     keep = ("bank_id", "total_nodes", "total_links", "total_documents", "nodes_by_fact_type",
@@ -424,6 +433,9 @@ def setup(ctx: "PluginContext") -> None:
         logger.info("hindsight-tools: memory_mode=context, registering no tools")
         return
     for name, fn, desc in _TOOLS + _STATS_TOOLS:
+        import inspect as _insp
+        if len(_insp.signature(fn).parameters) == 0:
+            raise ValueError(f"零参工具禁令（v0.1.14 判据纪律第五式）：{name} 裸零参，args=null 序列化陷阱")
         ctx.tool(name, fn, description=desc, config_fields=list(_CONFIG_FIELDS))
     if cfg.page_tools:
         for name, fn, desc in _PAGES_TOOLS:

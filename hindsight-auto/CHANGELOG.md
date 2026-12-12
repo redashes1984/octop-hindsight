@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.14] — 2026-12-13
+零参工具序列化陷阱根治（02:07 协作编排专家 CNSVXF 会话实锤：memory_bank_stats
+被以 args=null 调用，harness 校验拒「参数为空」重试 4 次全拒；卡帕西同工具
+args={} 通过 = 两例并观=规律非偶发）。
+- ①两个只读面零参/近零参工具加可选 `bank: str | None = None`：schema properties
+  非空、required 空；显式传入时覆盖表单/env/身份链解析（跨库显式读仅限
+  stats/pages_list 两个只读面，retain/recall/reflect 不放开防越库污染）。
+- ②setup 注册门禁：全部注册工具签名零参即 ValueError（加载熔断，防第三例）；
+  测试断言 6 工具 properties 非空 + 只读面全参数可缺省。
+- 判据纪律第五式入册：插件对 LLM 暴露的每个工具签名至少一个参数
+  （禁裸零参）——args=null 是模型序列化随机性，零参 schema=harness 拒收陷阱。
+- 取证注记：langchain 1.2.2 raw ToolCall(args=None) 实测在解析层崩
+  （base.py:1372 .copy() on None）= 工单"null→{} pydantic 默认"前提证伪；
+  {} 形态（harness 转换落地）单测钉死，null 形态以真机 ACP 双形判据收口。
+- banner PLUGIN_VERSION 与 plugin.yaml 一致性由测试锁定（版本串防漂移）。
+
 ## [0.1.13] — 2026-12-13
 熔断面收官单（00:22 ACP 卡帕西会话双测：memory_bank_stats 连测均 "memory backend
 unavailable"，后端 :8888 实测健康 = 21:28 全局 404 连击后熔断器持续 open 未恢复）。
