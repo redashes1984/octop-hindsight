@@ -227,4 +227,6 @@ package.
 as `👁` log lines (off by default). Run `pytest` inside the package for the
 offline mock-transport suite (32 tests, incl. official-loader integration).
 
+错误语义分层（v0.1.15）：404「Bank not found」等业务错返回体透传后端 detail 原文（含库名，可自证）；「memory backend unavailable」只对应连接故障/5xx/熔断/auth。memory_bank_stats / memory_pages_list 的 bank 参数：空串/缺省=自己的库（身份链），点名=跨库只读。
+
 熔断恢复注记（v0.1.13）：后端瞬时故障触发熔断后自动半开探测恢复，工具返回体附 circuit 元数据（state/opened_at/retry_after_seconds）；404 bank 不存在=业务态不计熔断。

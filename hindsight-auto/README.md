@@ -246,4 +246,6 @@ sensitive environments. No telemetry, no credentials in the package.
 
 Run `pytest` inside the package for the 45-test offline suite (incl. official-loader integration).
 
+错误语义分层（v0.1.15）：404「Bank not found」等业务错返回体透传后端 detail 原文（含库名，可自证）；「memory backend unavailable」只对应连接故障/5xx/熔断/auth。memory_bank_stats / memory_pages_list 的 bank 参数：空串/缺省=自己的库（身份链），点名=跨库只读。
+
 熔断恢复注记（v0.1.13）：后端瞬时故障（5xx/连接类）触发熔断后，插件自动半开探测恢复（60s 全窗+15s 节流），无需重启进程；401/403 凭据拒止类保持会话级闩锁（重启恢复）；404 bank 不存在=业务态不计熔断。

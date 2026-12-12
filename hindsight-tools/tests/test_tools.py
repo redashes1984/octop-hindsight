@@ -1041,3 +1041,57 @@ class TestZeroArgBanV0114:
         for name, fn, *_ in rd:
             params = list(inspect.signature(fn).parameters.values())
             assert all(p.default is not inspect.Parameter.empty for p in params), f"{name} 含必填参数，null args 不可达默认路径"
+
+
+class TestErrorMappingV0115:
+    """第六式（02:33 CNSVXF 三发矩阵）：404 业务 detail 透传，熔断文案只配熔断态。"""
+
+    async def test_404_detail_passthrough(self, wired):
+        client, captured, responses = wired
+        responses.append(httpx.Response(404, json={"detail": "Bank 'nonexistent-xyz-9527' not found"}))
+        out = json.loads(await plugin_main.memory_bank_stats(bank="nonexistent-xyz-9527"))
+        assert out["ok"] is False
+        assert out["error"] == "Bank 'nonexistent-xyz-9527' not found"  # ②形：原文自证
+        assert "circuit" not in out  # 业务错不贴熔断标签
+
+    async def test_404_all_read_tools_detail(self, wired):
+        """统一分类器：recall/retain/reflect 三工具同享 detail 透传。"""
+        client, captured, responses = wired
+        responses.append(httpx.Response(404, json={"detail": "Bank 'z' not found"}))
+        out = json.loads(await plugin_main.memory_recall(query="q"))
+        assert out["ok"] is False and out["error"] == "Bank 'z' not found"
+        responses.append(httpx.Response(404, json={"detail": "Bank 'z' not found"}))
+        out = json.loads(await plugin_main.memory_retain(content="c"))
+        assert out["ok"] is False and out["error"] == "Bank 'z' not found"
+        responses.append(httpx.Response(404, json={"detail": "Bank 'z' not found"}))
+        out = json.loads(await plugin_main.memory_reflect(query="q"))
+        assert out["ok"] is False and out["error"] == "Bank 'z' not found"
+
+    async def test_5xx_maps_to_unavailable_with_circuit(self, wired):
+        client, captured, responses = wired
+        responses.append(httpx.Response(502, text="bad gateway"))
+        out = json.loads(await plugin_main.memory_bank_stats())
+        assert out["ok"] is False
+        assert out["error"].startswith("memory backend unavailable")
+        assert out["circuit"]["state"] == "open"  # 熔断面文案守恒（v0.1.13 契约不回归）
+
+    async def test_connect_error_maps_to_unavailable(self, wired):
+        client, captured, responses = wired
+        # 传输故障：MockTransport 换抛异常 handler
+        def boom(request):
+            raise httpx.ConnectError("connection refused")
+        client._transport = httpx.MockTransport(boom)
+        out = json.loads(await plugin_main.memory_bank_stats())
+        assert out["ok"] is False and out["error"].startswith("memory backend unavailable")
+        assert out["circuit"]["state"] == "open"
+
+    async def test_empty_bank_string_falls_back_identity(self, wired):
+        """③形保留：显式空串=归一为缺省 → 身份链/默认库（兼容设计）。"""
+        client, captured, responses = wired
+        responses.append(httpx.Response(200, json={"bank_id": "octop-smoke", "total_nodes": 0}))
+        out = json.loads(await plugin_main.memory_bank_stats(bank=""))
+        assert out["ok"] is True
+        p = captured[-1][0]
+        assert p.endswith("/stats") and p.count("/banks/") == 1
+        seg = p.split("/banks/")[1].split("/")[0]
+        assert seg and seg != "nonexistent-xyz-9527"  # 归一到身份链/默认库（非点名库）

@@ -209,7 +209,18 @@ _DN_SYNC_TTL = 60.0
 _CIRCUIT_OPEN_WINDOW = 60.0
 _CIRCUIT_HALF_OPEN_AFTER = 30.0
 _CIRCUIT_PROBE_EVERY = 15.0
-PLUGIN_VERSION = "0.1.14"
+PLUGIN_VERSION = "0.1.15"
+
+
+def _detail_of(resp) -> str:
+    """后端 detail 原文优先，回退截断体（自证可诊断，v0.1.15）。"""
+    try:
+        d = resp.json().get("detail")
+        if isinstance(d, str) and d.strip():
+            return d.strip()[:300]
+    except Exception:
+        pass
+    return (resp.text or "")[:200]
 _DN_SYNC_MAX = 256
 # D1（v0.1.6）：WebUI 卡片显示名统一框架前缀（bank id 的 octop- 前缀不受影响）
 DISPLAY_PREFIX = "Octop-"
@@ -635,8 +646,14 @@ class HindsightClient:
         self._health_last_fail = 0.0
         self._health_open_calls = 0
         self._last_probe_at = 0.0
+        self._last_failure: tuple[str, str] | None = None  # v0.1.15 语义守恒
         self._dn_synced: OrderedDict[tuple[str, str], float] = OrderedDict()  # M2: 60s TTL 重发窗（0.1.4 永久集在删库重建下名字哑巴）
         self.pending_retains = 0  # 队列在途计数，供 prefetch_waits_for_retain 消费
+
+    @property
+    def last_failure(self) -> tuple[str, str] | None:
+        """最近一次请求失败的 (kind, detail)。kind: auth|business|transport|circuit。"""
+        return self._last_failure
 
     @property
     def degraded(self) -> bool:
@@ -766,6 +783,7 @@ class HindsightClient:
             return None
         retry_after = self._circuit_retry_after()
         if retry_after > 0:
+            self._last_failure = ("circuit", f"circuit open, retry in {retry_after:.0f}s")
             return None  # 熔断窗内快速失败（调用侧以 circuit_meta 呈现）
         if self._health_open:
             self._last_probe_at = time.time()  # 半开探测记账（节流）
@@ -784,9 +802,11 @@ class HindsightClient:
                 # 传输层故障（连接/超时/死 loop=m4）→ 计入健康熔断
                 self._evict(loop_key)
                 self._health_fail()
+                self._last_failure = ("transport", f"{type(exc).__name__}: {exc}")
                 logger.warning("hindsight: %s %s failed: %s", method, path, exc)
                 return None
             if resp.status_code in (401, 403):
+                self._last_failure = ("auth", f"HTTP {resp.status_code} credential rejected")
                 self._degraded = True
                 if not self._degrade_logged:
                     self._degrade_logged = True
@@ -800,12 +820,16 @@ class HindsightClient:
                 continue
             if resp.status_code >= 500:
                 self._health_fail()
+                self._last_failure = ("transport", f"HTTP {resp.status_code} {_detail_of(resp)}")
                 logger.warning("hindsight: %s %s -> HTTP %d %s", method, path, resp.status_code, resp.text[:200])
                 return None
             if resp.status_code >= 400:
-                # 404（含 Bank not found）= 业务态，静默降级不计熔断（v0.1.13 判据1）
+                # 404（含 Bank not found）= 业务态，静默降级不计熔断（v0.1.13 判据1）；
+                # v0.1.15 语义守恒：detail 原文记入 last_failure，tools 层透传（②形自证）
+                self._last_failure = ("business", f"{_detail_of(resp)}")
                 logger.warning("hindsight: %s %s -> HTTP %d %s", method, path, resp.status_code, resp.text[:200])
                 return None
+            self._last_failure = None
             self._health_ok()  # 任何到达后端的合法响应（含业务 4xx）= 服务活着
             try:
                 return resp.json()

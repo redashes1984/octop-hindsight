@@ -97,13 +97,21 @@ def _json(payload: dict[str, Any]) -> str:
 
 
 def _degraded_payload(client: Any, bank_key: str = "banks") -> dict[str, Any]:
-    """v0.1.13 判据3：degraded 返回体附熔断元数据。"""
-    meta = getattr(client, "circuit_meta", None)
+    """v0.1.15 第六式：异常映射单点分类器（状态码语义守恒，文案不跨层折叠）。
+    business 4xx（404 bank not found 等）→ 后端 detail 原文透传（自证可诊断）；
+    auth/transport/circuit → "memory backend unavailable" + circuit 元数据（v0.1.13 面）。"""
     payload: dict[str, Any] = {"ok": False, "error": "memory backend unavailable"}
+    lf = getattr(client, "last_failure", None)
+    if lf:
+        kind, detail = lf
+        if kind == "business" and detail:
+            payload["error"] = detail
+            return payload
+        payload["error"] = f"memory backend unavailable ({kind})"
+    meta = getattr(client, "circuit_meta", None)
     if callable(meta):
         m = meta()
         if m:
-            payload["error"] = "memory backend unavailable (circuit open)" if m.get("state") in ("open", "half_open", "auth") else payload["error"]
             payload["circuit"] = m
     return payload
 
@@ -260,7 +268,8 @@ async def memory_reflect(query: str, context_budget: int | None = None, audit: b
         tags=cfg.reflect_tags or None, tags_match=cfg.reflect_tags_match,
     )
     if not text:
-        return _json({"ok": False, "error": "no relevant memories (backend degraded or empty)", "text": ""})
+        p = _degraded_payload(client); p["text"] = ""
+        return _json(p)
     payload: dict[str, Any] = {"ok": True, "bank": bank, "text": text}
     if audit:
         # m7：v1.3.2 /reflect 响应仅 {text}；审计=回显本次调用参数

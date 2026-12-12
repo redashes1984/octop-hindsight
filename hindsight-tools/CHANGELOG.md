@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.1.15] — 2026-12-13
+错误语义分层（02:33 CNSVXF ACP 三发矩阵定罪：②不存在库被折叠进
+"memory backend unavailable" 笼统文案——熔断面 v0.1.13 修对（返回体无 circuit
+字段），但 tools 层 catch-all 文案未分层，已误导两个专家得出"后端挂了"的
+错误运维结论）。
+- ①client 新增 last_failure 通道：(kind, detail)，kind ∈ auth|business|
+  transport|circuit；404 等业务 4xx 记后端 detail 原文（_detail_of：JSON
+  detail 优先，回退截断体）。
+- ②tools 层 _degraded_payload 升级为单点异常分类器（6 工具共用，防复发）：
+  business → detail 原文透传（含 bank 名，自证可诊断，§6 精神回归）；
+  auth/transport/circuit → "memory backend unavailable (kind)" + circuit
+  元数据（v0.1.13 契约守恒）。
+- ③bank 参数空串归一化行为显式保留并测试钉死（③形=兼容设计：
+  空串/缺省=自己的库，点名=跨库只读，README 同步）。
+- 判据纪律第六式入册：**可观测契约=状态码语义守恒，文案不得跨层折叠**——
+  熔断面与文案面是两层，修一层不修另一层=同款误导复发。
+- 测试 +5：404 detail 透传（stats）、三工具同分类器抽测、5xx→unavailable+
+  circuit 断言、ConnectError→unavailable 断言、空串回退身份链断言。
+- Error semantics layered: business 4xx payloads carry the backend detail
+  verbatim; circuit/auth/transport keep the generic unavailable wording.
+
 ## [0.1.14] — 2026-12-13
 零参工具序列化陷阱根治（02:07 协作编排专家 CNSVXF 会话实锤：memory_bank_stats
 被以 args=null 调用，harness 校验拒「参数为空」重试 4 次全拒；卡帕西同工具
