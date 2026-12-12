@@ -64,6 +64,7 @@ except ImportError:  # 裸导入环境（pytest / smoke）：按 __file__ 同目
 
 HindsightConfig = _hc.HindsightConfig
 get_client = _hc.get_client
+get_identity_resolver = _hc.get_identity_resolver
 strip_query_lines = _hc.strip_query_lines
 
 if TYPE_CHECKING:
@@ -575,6 +576,8 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
     def _identity_banks(self, item: dict[str, Any]) -> list[str]:
         """转写条目的写面库列表（v0.1.2）：code/name 条目值 > cfg 环境值。"""
         cfg = self._config
+        # v0.1.3 链：条目值（configurable/注入）> cfg（env/表单）> 行号自动翻译
+        #（resolve_bank 内部完成：agent_id 纯数字行号且 code/name 皆空时）
         return cfg.write_banks(
             agent_id=item.get("agent_id"),
             agent_name=item.get("agent_name") or cfg.agent_name,
@@ -582,8 +585,17 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         )
 
     def _display_for(self, item: dict[str, Any]) -> str:
-        """卡片显示名（真名优先，运行码兜底不上卡片）。"""
-        return str(item.get("agent_name") or self._config.agent_name or "")
+        """卡片显示名（真名优先；v0.1.3 行号自动翻译兜底，运行码不上卡片）。"""
+        display = str(item.get("agent_name") or self._config.agent_name or "")
+        if not display:
+            display = self._translate_identity(item)[1]
+        return display
+
+    def _translate_identity(self, item: dict[str, Any]) -> tuple[str, str]:
+        """行号→(code,name) 自动翻译（resolver 单例，失败=空元组）。"""
+        from hindsight_client import get_identity_resolver
+
+        return get_identity_resolver().translate(str(item.get("agent_id") or ""))
 
     async def _sync_display_names(self, banks: list[str], items: list[dict[str, Any]]) -> None:
         """写成功后同步 bank 卡片显示名（失败仅 WARN，不阻断）。"""

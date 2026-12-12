@@ -110,8 +110,8 @@ export HINDSIGHT_API_KEY="<你的组织 key>"       # 2. 云模式；自托管�
 |---|---|---|---|
 | REFLECT_TAGS | （空） | reflect 标签过滤，透传 /reflect body（空=全库推理） | `user,proj` |
 | REFLECT_TAGS_MATCH | `any` | reflect 标签匹配模式 | `all` |
-| AGENT_CODE | （空） | 运行码环境级注入（b12 无 configurable 注入点；表单 agent_code 优先）——{agent_code} 模板变量源 | `56XNNC` |
-| AGENT_NAME | （空） | 显示名环境级注入（表单 agent_name 优先）——{agent_name} 变量源 + bank 卡片 display_name 同步值 | `Ops · 运维工程师` |
+| AGENT_CODE | （空） | 运行码：**默认自动识别**（本机 octop.db 只读翻译行号→码，OCTOP_HOME/DATABASE_URL 自适应），表单 agent_code > 此 env > 自动 | `56XNNC` |
+| AGENT_NAME | （空） | 显示名：默认自动识别（同翻译链的 name 列），表单 agent_name > 此 env > 自动；进 {agent_name} 变量并同步 bank 卡片 display_name | `Ops · 运维工程师` |
 | ADDITIONAL_BANKS | （空） | 多库扇出：额外读写库列表（逗号分隔保序去重）。tools 写面=尽力而为部分成功（主库失败不短路附加库，与 Hermes「主库失败即止」不同）；auto 线逐库独立重试 | `team,project-x` |
 | RECALL_ADDITIONAL_BANKS | （空） | 只读召回库列表（排写面之后） | `shared-lib` |
 | TIMEOUT | `10.0` | retain/通用请求 read 超时秒数（连接 5s/recall 15s/reflect 90s 链固定） | `30` |
@@ -124,6 +124,16 @@ export HINDSIGHT_API_KEY="<你的组织 key>"       # 2. 云模式；自托管�
 | RETAIN_INDICATOR | `false` | 落库排队时 INFO 日志 👁 计数行 | `true` |
 | PAGE_TOOLS | `true` | tools 包注册 pages 工具 | `false` |
 | PAGE_CREATE_TOOL | `false` | tools 包注册建页工具 | `true` |
+
+## 零配置身份（v0.1.3）
+
+插件自动识别当前专家：运行时给的是 agents 表**行号**（configurable.agent_id /
+observability id），插件以**只读**方式查本机 Octop 控制面存储翻译为运行码与显示名——
+sqlite URI `mode=ro` 强制（禁写禁 DDL，timeout 2s，单条 SELECT，LRU-64 + 表级 30s TTL），
+路径统一 `<base>/octop.db` 且以文件存在为判据（`OCTOP_HOME` 指定 base，缺省 `~/.octop`；目录在而文件不在=静默回退，v0.1.4 修复桌面形态）；env `DATABASE_URL` 以
+`postgres://` 开头（octop.service 注入形态）时 psycopg 只读懒连接。
+零凭据出网、任何失败静默回退全局 bank。行号本身**永不**用作 bank 名。
+翻译优先级：表单 agent_code/agent_name > HINDSIGHT_AGENT_CODE/NAME > 自动翻译。
 
 ## 故障降级行为
 

@@ -36,6 +36,7 @@ except ImportError:  # 裸导入环境（pytest / smoke）：按 __file__ 同目
 
 HindsightConfig = _hc.HindsightConfig
 get_client = _hc.get_client
+get_identity_resolver = _hc.get_identity_resolver
 parse_tags = _hc.parse_tags
 
 if TYPE_CHECKING:
@@ -145,6 +146,8 @@ async def memory_retain(
             ok_banks.append(bank)
     if ok_banks:
         display = _current_agent_name() or cfg.agent_name
+        if not display:  # v0.1.3 零配置：行号自动翻译的显示名兜底
+            display = get_identity_resolver().translate(_current_agent_id())[1]
         for bank in ok_banks:
             await client.sync_display_name(bank, display)  # v0.1.2 卡片可读名（失败静默）
         return _json({"ok": True, "banks": ok_banks, "stored": True})

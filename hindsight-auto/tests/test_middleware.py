@@ -1005,3 +1005,68 @@ class TestSanitizeBankNameV012:
             assert client.retain_banks == ["octop-main"]
         finally:
             m._atexit_flush()
+
+
+# ---------------------------------------------------------- v0.1.3 零配置身份链
+
+import sqlite3 as _sqlite3  # noqa: E402
+from hindsight_client import IdentityResolver, reset_identity_resolver_for_tests  # noqa: E402
+
+
+def _make_agents_db(path, rows=((1, "56XNNC", "main"), (2, "S376V5", "卡帕西知识库专家"))):
+    conn = _sqlite3.connect(path)
+    conn.execute("CREATE TABLE IF NOT EXISTS agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+    conn.executemany("INSERT OR REPLACE INTO agents VALUES (?,?,?)", list(rows))
+    conn.commit()
+    conn.close()
+    return path
+
+
+class TestIdentityV013:
+    async def test_capture_row_number_translates_to_code_bank(self, tmp_path, monkeypatch):
+        """auto 主链零配置：configurable.agent_id=行号 → octop-{运行码} + 显示名同步。"""
+        import sqlite3
+        db = tmp_path / "octop.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+        conn.execute("INSERT INTO agents VALUES (3, 'TF4G7D', 'Ops · 运维工程师')")
+        conn.commit(); conn.close()
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path=str(db))
+        client = FakeClient()
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_code}")
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "3", "thread_id": "t"}})
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-TF4G7D"]           # 机读=运行码
+            assert client.display_syncs == [("octop-TF4G7D", "Ops · 运维工程师")]  # 人读=显示名
+        finally:
+            reset_identity_resolver_for_tests()
+            m._atexit_flush()
+
+    async def test_capture_auto_identity_blocked_by_form_env(self, tmp_path, monkeypatch):
+        """env 级身份（cfg.agent_code）优先于自动翻译。"""
+        import sqlite3
+        db = tmp_path / "octop.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+        conn.execute("INSERT INTO agents VALUES (1, '56XNNC', 'main')")
+        conn.commit(); conn.close()
+        reset_identity_resolver_for_tests(db_path=str(db))
+        client = FakeClient()
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_code}", agent_code="ENVCODE")
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "1"}})
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-ENVCODE"]
+        finally:
+            reset_identity_resolver_for_tests()
+            m._atexit_flush()

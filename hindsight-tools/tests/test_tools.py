@@ -540,10 +540,13 @@ class TestBankNamingV012:
         out = json.loads(await plugin_main.memory_retain("x"))
         assert out["ok"] is True  # 显示名同步失败不阻断
 
-    async def test_line_number_never_enters_bank_name(self, wired, monkeypatch):
-        """行号禁入：仅有 agent_id=行号 时不得产出 octop-1/octop-2 类 bank 名。"""
+    async def test_untranslatable_row_falls_back_global(self, wired, monkeypatch):
+        """行号禁入裸名：不可翻译行号（fixture 无 99 行）不得产出 octop-99 类 bank。"""
         _, captured, _ = wired
-        monkeypatch.setattr(plugin_main, "_current_agent_id", lambda: "2")
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")
+        monkeypatch.setattr(plugin_main, "_current_agent_id", lambda: "99")
         out = json.loads(await plugin_main.memory_retain("x"))
         assert out["ok"] and captured[0][0] == "/v1/default/banks/octop/memories"  # 回退全局
 
@@ -558,3 +561,125 @@ class TestBankNamingV012:
         assert fields
         for fl in fields:
             assert {"agent_code", "agent_name"} <= {f["name"] for f in fl}
+
+
+# ---------------------------------------------------------- v0.1.3 零配置身份链
+
+import sqlite3 as _sqlite3  # noqa: E402
+from hindsight_client import IdentityResolver, reset_identity_resolver_for_tests  # noqa: E402
+
+
+def _make_agents_db(path, rows=((1, "56XNNC", "main"), (2, "S376V5", "卡帕西知识库专家"))):
+    conn = _sqlite3.connect(path)
+    conn.execute("CREATE TABLE IF NOT EXISTS agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+    conn.executemany("INSERT OR REPLACE INTO agents VALUES (?,?,?)", list(rows))
+    conn.commit()
+    conn.close()
+    return path
+
+
+@pytest.fixture
+def idb(tmp_path, monkeypatch):
+    """agents 表 fixture（CT111 真值行 1/2/3 同构）+ resolver 复位。"""
+    db = tmp_path / "octop.db"
+    _make_agents_db(str(db))
+    monkeypatch.delenv("OCTOP_HOME", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    reset_identity_resolver_for_tests(db_path=str(db))
+    yield db
+    reset_identity_resolver_for_tests()
+
+
+class TestIdentityV013:
+    def test_translate_row_to_code(self, idb):
+        r = IdentityResolver(db_path=str(idb))
+        assert r.translate("1") == ("56XNNC", "main")
+        assert r.translate("2") == ("S376V5", "卡帕西知识库专家")
+
+    def test_non_numeric_row_not_translated(self, idb):
+        r = IdentityResolver(db_path=str(idb))
+        assert r.translate("default") == ("", "")  # 行号=纯数字面
+
+    def test_missing_table_falls_back(self, tmp_path):
+        empty = tmp_path / "empty.db"
+        _sqlite3.connect(str(empty)).close()
+        r = IdentityResolver(db_path=str(empty))
+        assert r.translate("1") == ("", "")  # no such table 吞掉
+
+    def test_cache_hit_no_requery(self, idb):
+        import time as _t
+        r = IdentityResolver(db_path=str(idb))
+        assert r.translate("1") == ("56XNNC", "main")
+        _make_agents_db(str(idb), rows=((1, "NEWCODE", "main"),))  # 表级改值
+        assert r.translate("1") == ("56XNNC", "main")  # TTL 内命中缓存不重查
+        r._cache["1"] = ("56XNNC", "main", _t.monotonic() - 31)  # 推过期
+        assert r.translate("1") == ("NEWCODE", "main")  # 30s TTL 重载
+
+    def test_ro_uri_write_rejected(self, idb):
+        r = IdentityResolver(db_path=str(idb))
+        assert r.translate("1")[0] == "56XNNC"
+        conn = _sqlite3.connect(f"file:{idb}?mode=ro", uri=True, timeout=2.0)
+        with pytest.raises(_sqlite3.OperationalError):  # 只读 URI 禁写
+            conn.execute("UPDATE agents SET name='x' WHERE id=1")
+        conn.close()
+
+    def test_pg_missing_warns_quietly(self, idb):
+        r = IdentityResolver(db_path=str(idb), env={"DATABASE_URL": "postgres://u@h/db"})
+        import logging
+        # 本环境无 psycopg → WARN 降级，翻译空、不抛
+        assert r.translate("1") == ("", "")
+
+    async def test_e2e_row_number_to_template_bank(self, wired, idb, monkeypatch):
+        """端到端判据 5 离线化：agent_id=1（行号）→ octop-56XNNC。"""
+        _, captured, _ = wired
+        monkeypatch.setattr(plugin_main, "_current_agent_id", lambda: "1")
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop-56XNNC/memories"
+
+    async def test_form_agent_code_beats_auto(self, wired, idb, monkeypatch):
+        """优先级：表单 agent_code > 自动翻译。"""
+        _, captured, _ = wired
+        monkeypatch.setattr(plugin_main, "_current_agent_id", lambda: "1")
+        monkeypatch.setattr(plugin_main, "get_tool_config", lambda name: {"agent_code": "FORMCODE"})
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop-FORMCODE/memories"
+
+    def test_octop_home_env_used(self, tmp_path):
+        home = tmp_path / "ocho"
+        (home).mkdir()
+        _make_agents_db(str(home / "octop.db"))
+        r = IdentityResolver(env={"OCTOP_HOME": str(home)})
+        assert r.translate("1") == ("56XNNC", "main")
+
+
+class TestIdentityPathV014:
+    """v0.1.4 微修单：fallback 判文件不判目录（双环境探针）。"""
+
+    def test_home_fallback_finds_default_db(self, tmp_path, monkeypatch):
+        """无 OCTOP_HOME：fixture HOME 下 ~/.octop/octop.db 正确命中。"""
+        home = tmp_path / "phome"
+        (home / ".octop").mkdir(parents=True)
+        _make_agents_db(str(home / ".octop" / "octop.db"))
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.setenv("HOME", str(home))
+        r = IdentityResolver()
+        assert r._resolve_db_path() == str(home / ".octop" / "octop.db")
+        assert r.translate("1") == ("56XNNC", "main")
+
+    def test_dir_exists_without_file_is_none(self, tmp_path, monkeypatch):
+        """目录存在、文件不存在 → None（静默回退，不产生 sqlite "file is not a database"）。"""
+        home = tmp_path / "empty-home"
+        (home / ".octop").mkdir(parents=True)
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.setenv("HOME", str(home))
+        r = IdentityResolver()
+        assert r._resolve_db_path() is None
+        assert r.translate("1") == ("", "")
+
+    def test_octop_home_dir_without_file(self, tmp_path):
+        """OCTOP_HOME 指到无 octop.db 的目录 → None。"""
+        d = tmp_path / "octhome"
+        d.mkdir()
+        r = IdentityResolver(env={"OCTOP_HOME": str(d)})
+        assert r._resolve_db_path() is None
+        assert r.translate("1") == ("", "")

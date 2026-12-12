@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.1.4] — 2026-12-12
+零配置路径解析微修（发行形态缺陷，CT111 v0.1.3 终验 PASS 后发行面复查发现）。
+- 缺陷：IdentityResolver._resolve_db_path 无 OCTOP_HOME 的 fallback 返回
+  `~/.octop` 目录本身且用 exists() 判目录——桌面/普通安装（目录在、库文件不在
+  或非标准布局）下 sqlite 报 "file is not a database" 被静默吞，零配置身份链
+  在该形态断裂。v0.1.3 fixture 预演全走 OCTOP_HOME 注入路径，掩盖了 fallback
+  分支（fixture 盲区，入测试套件教训）。
+- 修复：两路统一 `base/octop.db` 文件名 + `is_file()` 判据；目录存在文件缺失
+  → None 静默回退全局 bank。
+- 测试 +3：无 OCTOP_HOME+fixture HOME 命中 `~/.octop/octop.db`、目录在文件不
+  在→None（tools/auto 双环境探针中 tools 侧离线化）、OCTOP_HOME 指空目录→None。
+  Path resolution now always targets `<base>/octop.db` gated by is_file();
+  the home fallback branch (untested by the OCTOP_HOME-based v0.1.3 probe)
+  is pinned by 3 new tests.
+
+## [0.1.3] — 2026-12-12
+零配置自动身份链（棣民定调：插件必须自己识别专家 ID 并自动建库）。
+- 新增 `IdentityResolver`：运行时行号（tools=current_log_agent_id，auto=configurable.agent_id）
+  → (运行码, 显示名) 只读翻译。源按部署形态自动选择：① sqlite——OCTOP_HOME/octop.db
+  优先、默认 ~/.octop/octop.db，`file:…?mode=ro` URI 强制只读（禁写禁 DDL，实测写
+  语句 OperationalError）、timeout 2s、单条 SELECT；② PG——env DATABASE_URL 以
+  postgres 开头时 psycopg 懒加载只读连接（缺库/失败 WARN 一次不重试，读事务只读）。
+  进程内 LRU-64 + 表级 30s TTL；任何失败静默回退链，零异常上抛。
+- resolve_bank 链更新：explicit 表单 > {agent_code}/{agent_name}（= 表单字段 >
+  env > **自动翻译（行号→码/名）**）> 全局回退；行号本身永不进 bank 名
+  （非数字/查无此行均回退）。
+- 真机模拟验收（CT111 同构 agents 表 fixture）：resolve(2)=octop-S376V5、
+  resolve(1)=octop-56XNNC、resolve("default")=全局、表单 agent_code 压自动 ✓。
+- 测试 +11（tools 9 / auto 2）：行号翻译/表缺失回退/缓存命中不重查/TTL 重载/
+  RO URI 写拒绝/PG 缺库 WARN/OCTOP_HOME 消费/e2e tools 行号→octop-56XNNC/
+  e2e auto 行号→octop-TF4G7D+显示名同步/env 压自动。
+  Zero-config identity: row-id -> runtime-code translation over read-only
+  sqlite (mode=ro URI, LRU+30s TTL) with lazy psycopg fallback; bank names
+  auto-resolve to octop-{agent_code} with display_name synced, row numbers
+  never surface in bank ids.
+
 ## [0.1.2] — 2026-12-12
 bank 命名可读性（棣民 WebUI 实锤 + 官方 loader 复验追加单）。
 - 模板新增 `{agent_code}` 运行码变量并设为默认（`octop-{agent_code}`）：真机取证

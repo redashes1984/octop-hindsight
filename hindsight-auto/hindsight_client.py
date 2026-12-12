@@ -33,7 +33,9 @@ import logging
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -191,6 +193,137 @@ def parse_session_context(raw: Any) -> str:
     return str(raw or "").strip()
 
 
+
+
+# ---------------------------------------------------------------- 身份自动识别
+# v0.1.3 零配置身份链（父会话实证：sqlite3 URI mode=ro 读 agents 表 RO-QUERY-OK）。
+# 运行时行号（configurable.agent_id / current_log_agent_id）→ (运行码, 显示名)。
+# 安全红线：sqlite 只读 URI 强制（mode=ro，禁写禁 DDL）；零凭据出网；PG 失败不重试超 1 次。
+
+_IDENTITY_TTL = 30.0
+_IDENTITY_LRU = 64
+
+
+class IdentityResolver:
+    """行号→(agent_code, agent_name) 只读翻译器（进程内 LRU+TTL，任何失败静默）。"""
+
+    def __init__(self, *, db_path: str | None = None, env: dict[str, str] | None = None) -> None:
+        self._db_path = db_path  # 测试注入位；None=按环境解析
+        self._env = env if env is not None else os.environ
+        self._cache: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
+        self._lock = threading.Lock()
+        self._warned: set[str] = set()
+
+    def _resolve_db_path(self) -> str | None:
+        """DB 路径解析（v0.1.4 修复发行形态缺陷）。
+
+        OCTOP_HOME 优先；无则 ~/.octop。两路统一 base/octop.db 文件名，
+        判据用 is_file()——0.1.3 的 fallback 返回目录本身且 exists() 判目录，
+        桌面/普通安装下 sqlite 报 "file is not a database" 静默败，零配置链断。
+        """
+        if self._db_path:
+            return self._db_path
+        home = (self._env.get("OCTOP_HOME") or "").strip()
+        base = Path(home) if home else Path.home() / ".octop"
+        candidate = base / "octop.db"
+        return str(candidate) if candidate.is_file() else None
+
+    def translate(self, row_id: str) -> tuple[str, str]:
+        """行号串 → (运行码, 显示名)；不可识别/任何失败 → ("", "")。永不抛。"""
+        row = str(row_id or "").strip()
+        if not row.isdigit():  # 行号=纯数字；"default"/"unknown"/运行码原样不参与翻译
+            return "", ""
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get(row)
+            if hit and now - hit[2] < _IDENTITY_TTL:
+                self._cache.move_to_end(row)
+                return hit[0], hit[1]
+        code, name = "", ""
+        try:
+            pg_url = (self._env.get("DATABASE_URL") or "").strip()
+            if pg_url.startswith("postgres"):
+                code, name = self._from_postgres(pg_url, row)
+            else:
+                code, name = self._from_sqlite(row)
+        except Exception:
+            code = name = ""
+        with self._lock:
+            self._cache[row] = (code, name, now if (code or name) else 0.0)
+            self._cache.move_to_end(row)
+            while len(self._cache) > _IDENTITY_LRU:
+                self._cache.popitem(last=False)
+        return code, name
+
+    def _from_sqlite(self, row_id: str) -> tuple[str, str]:
+        path = self._resolve_db_path()
+        if not path:
+            return "", ""
+        import sqlite3
+
+        uri = f"file:{Path(path).as_posix()}?mode=ro"  # 强制只读：禁 WAL 写、禁 DDL
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            row = conn.execute(
+                "SELECT agent_id, name FROM agents WHERE id = ?", (int(row_id),)
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return "", ""
+        return str(row[0] or "").strip(), str(row[1] or "").strip()
+
+    def _from_postgres(self, url: str, row_id: str) -> tuple[str, str]:
+        try:
+            import psycopg  # 懒加载：发行环境无 PG 依赖
+        except ImportError:
+            self._warn_once("psycopg")
+            return "", ""
+        try:
+            with psycopg.connect(url, connect_timeout=2, autocommit=True,
+                                 options="-c default_transaction_read_only=on") as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT agent_id, name FROM agents WHERE id = %s", (int(row_id),))
+                    row = cur.fetchone()
+        except Exception:
+            self._warn_once("pg")
+            return "", ""
+        if not row:
+            return "", ""
+        return str(row[0] or "").strip(), str(row[1] or "").strip()
+
+    def _warn_once(self, tag: str) -> None:
+        with self._lock:
+            first = tag not in self._warned
+            if first:
+                self._warned.add(tag)
+        if first:
+            logger.warning("hindsight: identity source unavailable (%s) — falling back to form/env", tag)
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+
+_IDENTITY: IdentityResolver | None = None
+_IDENTITY_LOCK = threading.Lock()
+
+
+def get_identity_resolver() -> IdentityResolver:
+    global _IDENTITY
+    with _IDENTITY_LOCK:
+        if _IDENTITY is None:
+            _IDENTITY = IdentityResolver()
+        return _IDENTITY
+
+
+def reset_identity_resolver_for_tests(**kw) -> IdentityResolver:
+    global _IDENTITY
+    with _IDENTITY_LOCK:
+        _IDENTITY = IdentityResolver(**kw)
+        return _IDENTITY
+
+
 # ---------------------------------------------------------------- 配置面
 
 # 真机分库探针（v0.1.4）：bank 命名安全字符集，模板展开结果须全匹配
@@ -301,6 +434,11 @@ class HindsightConfig:
         if tmpl and "{agent_" in tmpl:
             code = sanitize_bank_name(agent_code or "")
             name = sanitize_bank_name(agent_name or "")
+            if not (code or name) and agent_id:
+                # v0.1.3 零配置身份链：表单/env 皆空 → 行号自动翻译（LRU+TTL）
+                t_code, t_name = get_identity_resolver().translate(agent_id)
+                code = code or sanitize_bank_name(t_code)
+                name = name or sanitize_bank_name(t_name)
             values = {
                 "agent_code": code or name,          # 回退链：code→name（追加单第 2 条）
                 "agent_name": name or code,          # name→code，绝不到行号
