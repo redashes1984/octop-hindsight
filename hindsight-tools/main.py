@@ -1,0 +1,305 @@
+"""hindsight-tools — Octop 标准工具插件：显式读写 Hindsight 长期记忆（SPEC §4.1，6 工具全量）。
+
+工具面：memory_retain / memory_recall / memory_reflect / memory_pages_list /
+memory_page_create / memory_bank_stats。返回统一 JSON 字符串。
+所有工具带 config_fields 表单（api_url/bank_id/budget/tags，留空继承 env）。
+page 两工具受 HINDSIGHT_PAGE_TOOLS / HINDSIGHT_PAGE_CREATE_TOOL 门控
+（默认 on/off，读配置决定注册）；HINDSIGHT_MEMORY_MODE=context 时本包不注册
+任何工具（注入-only 模式，等价 Hermes memory_mode 两态）。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import TYPE_CHECKING, Any
+
+from hindsight_client import HindsightConfig, get_client, parse_tags
+
+if TYPE_CHECKING:
+    from octop_harness.plugins import PluginContext
+
+logger = logging.getLogger("octop.hindsight.tools")
+
+try:  # get_tool_config 读当前 Agent 保存的表单值（不是模型调用参数）
+    from octop_harness.plugins import get_tool_config
+except ImportError:  # 独立测试环境兜底
+    def get_tool_config(tool_name: str) -> dict[str, Any] | None:
+        return None
+
+
+def _config_for(tool_name: str) -> HindsightConfig:
+    """合并表单覆盖与环境配置（表单留空字段自动继承 env）。"""
+    return HindsightConfig.from_env(get_tool_config(tool_name) or {})
+
+
+def _json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+# ------------------------------------------------------------------ 记忆读写
+
+async def memory_retain(
+    content: str,
+    context: str | None = None,
+    tags: list[str] | None = None,
+    timestamp: str | None = None,
+    occurred_at: str | None = None,
+) -> str:
+    """Store information to Hindsight long-term memory (facts extracted server-side).
+
+    Args:
+        content: The information to store（要记住的内容）.
+        context: Short label, e.g. 'user preference'（简短标签，可选）.
+        tags: Extra tags, merged with retain_tags config, not replacing（与全局
+            标签合并）.
+        timestamp: ISO event time（事件时间，可选）.
+        occurred_at: ISO time the event actually happened（事件实际发生时间，可选）.
+
+    Returns:
+        JSON: {"ok": true, "bank": ...} / {"ok": false, "error": ...}.
+    """
+    if not content or not content.strip():
+        return _json({"ok": False, "error": "content is empty"})
+    cfg = _config_for("memory_retain")
+    client = get_client()
+    merged = list(dict.fromkeys(cfg.retain_tags + parse_tags(tags)))
+    metadata = {"source": cfg.retain_source} if cfg.retain_source else None
+    scopes = cfg.observation_scopes if cfg.observation_scopes in (
+        "per_tag", "combined", "all_combinations", "shared",
+    ) else None
+    ok = await client.retain(
+        cfg.bank_id,
+        content=content.strip(),
+        context=(context or "").strip() or None,
+        tags=merged,
+        timestamp=(timestamp or "").strip() or None,
+        occurred_at=(occurred_at or "").strip() or None,
+        metadata=metadata,
+        strategy=cfg.retain_strategy or None,
+        observation_scopes=scopes,
+    )
+    if ok:
+        return _json({"ok": True, "bank": cfg.bank_id, "stored": True})
+    return _json({"ok": False, "error": "memory backend unavailable (degraded)", "bank": cfg.bank_id})
+
+
+async def memory_recall(query: str, limit: int = 10, tags: list[str] | None = None, budget: str | None = None) -> str:
+    """Search long-term memory; relevance-ranked results (semantic+keyword+graph+rerank).
+
+    Args:
+        query: What to search for（检索问题）.
+        limit: Max results 1-50 (default 10)（返回条数）.
+        tags: Filter tags, default inherits recall_tags config（覆盖全局召回标签）.
+        budget: low/mid/high, default inherits config（召回预算覆盖）.
+
+    Returns:
+        JSON: {"ok": true, "results": [{"text","score","tags",...}], ...}.
+    """
+    if not query or not query.strip():
+        return _json({"ok": False, "error": "query is empty", "results": []})
+    cfg = _config_for("memory_recall")
+    client = get_client()
+    try:
+        n = max(1, min(int(limit), 50))
+    except (TypeError, ValueError):
+        n = 10
+    results = await client.recall(
+        cfg.bank_id,
+        query.strip(),
+        budget=(budget or "").strip() or cfg.budget,
+        max_tokens=cfg.recall_max_tokens,
+        tags=parse_tags(tags) or (cfg.recall_tags or None),
+        tags_match=cfg.recall_tags_match,
+        min_scores=cfg.recall_min_scores,
+        types=cfg.recall_types or None,
+    )
+    if results is None:
+        return _json({"ok": False, "error": "memory backend unavailable (degraded)", "results": []})
+    # 客户端排除标签：带任一排除标签的记忆从结果剔除（留库不删）
+    if cfg.recall_exclude_tags:
+        results = [r for r in results if not set(r.get("tags") or []) & set(cfg.recall_exclude_tags)]
+    out = []
+    for r in results[:n]:
+        scores = r.get("scores") if isinstance(r.get("scores"), dict) else {}
+        out.append({
+            "text": r.get("text"),
+            "score": scores.get("final", r.get("score")),
+            "tags": r.get("tags") or [],
+            "type": r.get("type"),
+        })
+    return _json({"ok": True, "bank": cfg.bank_id, "budget": cfg.budget, "results": out})
+
+
+async def memory_reflect(query: str, context_budget: int | None = None, audit: bool = False) -> str:
+    """Synthesize a reasoned answer across all stored memories (slow, 90s, 429-backoff).
+
+    Args:
+        query: The question to reflect on（反思问题）.
+        context_budget: Max tokens for the synthesis context（合成上下文预算，可选）.
+        audit: Include server-side trace/audit fields when available（返回审计信息）.
+
+    Returns:
+        JSON: {"ok": true, "text": markdown, ...}.
+    """
+    if not query or not query.strip():
+        return _json({"ok": False, "error": "query is empty"})
+    cfg = _config_for("memory_reflect")
+    client = get_client()
+    try:
+        cb = int(context_budget) if context_budget else cfg.recall_max_tokens
+    except (TypeError, ValueError):
+        cb = cfg.recall_max_tokens
+    text = await client.reflect(
+        cfg.bank_id, query.strip(),
+        budget=cfg.reflect_budget or cfg.budget, max_tokens=cb,
+    )
+    if not text:
+        return _json({"ok": False, "error": "no relevant memories (backend degraded or empty)", "text": ""})
+    payload: dict[str, Any] = {"ok": True, "bank": cfg.bank_id, "text": text}
+    if audit:
+        # reflect 响应里的非 text 字段（usage/trace 等）随审计一并回传
+        payload["raw"] = text if text.lstrip().startswith("{") else None
+    return _json(payload)
+
+
+# ------------------------------------------------------------------ 页面工具
+
+async def memory_pages_list(query: str | None = None, limit: int = 10) -> str:
+    """List Hindsight pages (documents the server writes from memory).
+
+    Args:
+        query: Optional search text; without it the page tree is listed（带词走
+            搜索，不带词列树）.
+        limit: Max pages (1-20, default 10).
+
+    Returns:
+        JSON: {"ok": true, "pages": [{"name","id","tags","description"}, ...]}.
+    """
+    cfg = _config_for("memory_pages_list")
+    client = get_client()
+    pages: list[dict[str, Any]] = []
+    if query and query.strip():
+        results = await client.pages_search(cfg.bank_id, query.strip(), limit=min(max(int(limit), 1), 20))
+        if results is None:
+            return _json({"ok": False, "error": "memory backend unavailable", "pages": []})
+        for p in results:
+            pages.append({"name": p.get("name"), "id": p.get("id") or p.get("page_id"),
+                          "snippet": (p.get("snippet") or "")[:200], "tags": p.get("tags") or []})
+    else:
+        roots = await client.pages_tree(cfg.bank_id)
+        if roots is None:
+            return _json({"ok": False, "error": "memory backend unavailable", "pages": []})
+
+        def _walk(nodes: list[dict]) -> None:
+            for nd in nodes:
+                if nd.get("kind") == "page" or nd.get("mental_model_id"):
+                    pages.append({"name": nd.get("name"), "id": nd.get("mental_model_id") or nd.get("id"),
+                                  "description": (nd.get("description") or "")[:200], "tags": nd.get("tags") or []})
+                _walk(nd.get("children") or [])
+
+        _walk(roots)
+        pages = pages[: max(int(limit), 1)]
+    return _json({"ok": True, "bank": cfg.bank_id, "pages": pages})
+
+
+async def memory_page_create(title: str, content: str, tags: list[str] | None = None) -> str:
+    """Create a page Hindsight writes from memory and keeps refreshed on its own.
+
+    页面每次刷新都消耗模型调用——仅在用户明确要求建页时调用。
+
+    Args:
+        title: Short page title（页面标题）.
+        content: The question the page answers, re-asked every refresh（页面要
+            持续回答的问题）.
+        tags: Optional tags（页面标签）.
+
+    Returns:
+        JSON: {"ok": true, "page_id": ...} / {"ok": false, ...}.
+    """
+    if not title.strip() or not content.strip():
+        return _json({"ok": False, "error": "title and content are required"})
+    cfg = _config_for("memory_page_create")
+    client = get_client()
+    data = await client.page_create(
+        cfg.bank_id, name=title.strip(), source_query=content.strip(), tags=parse_tags(tags) or None
+    )
+    if data:
+        return _json({"ok": True, "bank": cfg.bank_id, "page_id": data.get("page_id"),
+                      "mental_model_id": data.get("mental_model_id")})
+    return _json({"ok": False, "error": "page creation failed (backend unavailable)"})
+
+
+async def memory_bank_stats() -> str:
+    """Report Hindsight bank size/activity stats (nodes, links, pending ops).
+
+    Returns:
+        JSON: {"ok": true, "stats": {...}} — 最小可见性集，对应 Hermes dashboard 侧.
+    """
+    cfg = _config_for("memory_bank_stats")
+    client = get_client()
+    data = await client.stats(cfg.bank_id)
+    if data is None:
+        return _json({"ok": False, "error": "memory backend unavailable"})
+    keep = ("bank_id", "total_nodes", "total_links", "total_documents", "nodes_by_fact_type",
+            "pending_operations", "failed_operations", "last_memory_write_at", "total_observations")
+    return _json({"ok": True, "stats": {k: data.get(k) for k in keep if k in data}})
+
+
+# ------------------------------------------------------------------ 入口
+
+# 表单字段：留空 = 继承 env（SPEC §4.1 末行）
+_CONFIG_FIELDS = [
+    {"name": "api_url", "type": "text", "label": "API URL", "required": False,
+     "placeholder": "https://api.hindsight.ai", "helpKey": "留空继承 HINDSIGHT_API_URL"},
+    {"name": "bank_id", "type": "text", "label": "Bank ID", "required": False, "placeholder": "octop",
+     "helpKey": "留空继承 HINDSIGHT_BANK_ID"},
+    {"name": "budget", "type": "text", "label": "Recall budget", "required": False, "placeholder": "mid",
+     "helpKey": "low/mid/high；留空继承 HINDSIGHT_BUDGET"},
+    {"name": "tags", "type": "text", "label": "Retain tags", "required": False, "placeholder": "octop",
+     "helpKey": "逗号分隔；留空继承 HINDSIGHT_RETAIN_TAGS"},
+]
+
+# 工具名 → (函数, description)。description 给模型读：英文 + 中文示例
+_TOOLS: list[tuple[str, Any, str]] = [
+    ("memory_retain", memory_retain,
+     "Store information to long-term memory (Hindsight). The backend extracts structured "
+     "facts, resolves entities, indexes for retrieval. 例：memory_retain(content='用户偏好深色主题', context='user preference')"),
+    ("memory_recall", memory_recall,
+     "Search long-term memory; relevance-ranked results via semantic+keyword+entity-graph+reranker. "
+     "例：memory_recall(query='用户对主题的偏好', limit=5)"),
+    ("memory_reflect", memory_reflect,
+     "Synthesize a reasoned answer across all stored memories (slow call). "
+     "例：memory_reflect(query='主题偏好的历史变化')"),
+]
+
+_PAGES_TOOLS: list[tuple[str, Any, str]] = [
+    ("memory_pages_list", memory_pages_list,
+     "List the bank's pages (living documents Hindsight writes from memory). "
+     "例：memory_pages_list(query='renovation')"),
+    ("memory_page_create", memory_page_create,
+     "Create a page Hindsight keeps up to date; every page costs model calls per refresh, "
+     "create ONLY on explicit user request. 例：memory_page_create(title='房改进度', "
+     "content='房改当前状态与未决事项？')"),
+]
+
+_STATS_TOOLS: list[tuple[str, Any, str]] = [
+    ("memory_bank_stats", memory_bank_stats,
+     "Report long-term memory bank stats (node/link/op counts). 例：memory_bank_stats()"),
+]
+
+
+def setup(ctx: "PluginContext") -> None:
+    """注册工具面（kind: tool 入口）。门控：memory_mode / page_tools / page_create_tool。"""
+    cfg = HindsightConfig.from_env()
+    if cfg.memory_mode == "context":
+        # context 态 = 仅自动注入、无显式工具（hindsight-auto 负责注入）
+        logger.info("hindsight-tools: memory_mode=context, registering no tools")
+        return
+    for name, fn, desc in _TOOLS + _STATS_TOOLS:
+        ctx.tool(name, fn, description=desc, config_fields=list(_CONFIG_FIELDS))
+    if cfg.page_tools:
+        for name, fn, desc in _PAGES_TOOLS:
+            if name == "memory_page_create" and not cfg.page_create_tool:
+                continue  # 建页默认关（每页刷新消耗模型调用）
+            ctx.tool(name, fn, description=desc, config_fields=list(_CONFIG_FIELDS))

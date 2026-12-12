@@ -1,0 +1,603 @@
+"""Hindsight REST 客户端（tested against Hindsight API 1.3.2）—— hindsight-tools / hindsight-auto 共享代码。
+
+插件包是独立 ZIP、互不可见，两包各携带一份完全相同的本模块（sha256 一致），
+由构建脚本从 hindsight-tools 复制同步（源头唯一，分发两份）。
+
+契约来源：对目标后端 openapi + curl 实测核对（自托管 1.3.2 与官方云同 v1 路由）：
+- retain: POST /v1/default/banks/{bank}/memories
+    body {"items":[MemoryItem], "async": bool}；MemoryItem 含 content/context/
+    tags/document_id/timestamp/occurred_at/metadata/observation_scopes/strategy/
+    update_mode。SPEC §3 的单对象摆法实测 422（缺 items），已按真实 items 形态
+    实现；SPEC §3 的 /memories/batch 端点不存在，批量走同一 items 数组。
+- recall: POST .../memories/recall body {query,budget,max_tokens,tags,tags_match,
+    min_scores{semantic,keyword},types,include} → {results:[{text,type,tags,
+    scores{final,reranker,semantic,keyword},...}],...}
+- reflect: POST .../reflect body {query,budget,max_tokens,context,tags,tags_match}
+    → {text: markdown}
+- pages: GET .../pages/search?q=&limit= / GET .../pages/tree?detail=basic
+    / POST .../pages {name,source_query,tags}（创建，201）
+- stats: GET /v1/default/banks/{bank}/stats
+- health: GET /health
+
+设计纪律（SPEC §6）：全异步 httpx 单例；超时 连接5s/retain10s/recall15s/reflect90s；
+任何后端故障 = 静默降级 + logging.warning，绝不向 harness 抛异常；401/403 →
+无记忆模式（degraded 短路）；配置优先级 config_fields > env > 默认值；IP 只作
+env 默认值出现一次。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+logger = logging.getLogger("octop.hindsight")
+
+# ---------------------------------------------------------------- 默认值
+
+ENV = "HINDSIGHT_"  # 全部配置键共用前缀
+DEFAULT_API_URL = "https://api.hindsight.ai"  # 官方云默认（SPEC §5 发行口径）；自托管用 HINDSIGHT_API_URL 显式覆盖
+DEFAULT_BANK_ID = "octop"
+DEFAULT_BANK_ID_TEMPLATE = "octop-{agent_id}"
+DEFAULT_BUDGET = "mid"
+DEFAULT_REFLECT_BUDGET = ""  # 空 = 跟随 recall budget
+DEFAULT_MEMORY_MODE = "tools"  # tools=注入+工具 / context=仅注入（无工具面）
+DEFAULT_RECALL_MAX_TOKENS = 4096
+DEFAULT_RECALL_MAX_INPUT_CHARS = 800
+DEFAULT_RETAIN_EVERY_N = 1
+DEFAULT_RETAIN_TAGS = "octop"
+DEFAULT_RETAIN_CONTEXT = "conversation between Octop Agent and the User"
+DEFAULT_RETAIN_USER_PREFIX = "User"
+DEFAULT_RETAIN_ASSISTANT_PREFIX = "Assistant"
+DEFAULT_OBSERVATION_SCOPES = "shared"
+DEFAULT_RECALL_TAGS_MATCH = "any"
+DEFAULT_PROMPT_PREAMBLE = "Recalled long-term memories relevant to this turn (Hindsight):"
+
+VALID_BUDGETS = ("low", "mid", "high")
+VALID_TAGS_MATCH = ("any", "all", "any_strict", "all_strict", "exact", "none")
+VALID_MEMORY_MODES = ("tools", "context")
+VALID_FACT_TYPES = ("observation", "world", "experience")
+VALID_PREFETCH_METHODS = ("recall", "reflect", "paginated", "link_budget")
+VALID_OBSERVATION_SCOPES = ("per_tag", "combined", "all_combinations", "shared")
+VALID_TOKENS_MODES = ("fixed", "per_message")
+
+# 超时（秒）：连接 5 / retain 10 / recall 15 / reflect 90（SPEC §6）
+TIMEOUT_CONNECT = 5.0
+TIMEOUT_RETAIN = 10.0
+TIMEOUT_RECALL = 15.0
+TIMEOUT_REFLECT = 90.0
+# reflect 后端并发锁 30，429 指数退避重试 2 次（SPEC §4.1）
+REFLECT_429_BACKOFF = (3.0, 9.0)
+
+
+# ---------------------------------------------------------------- 解析助手
+
+def env_str(key: str, default: str = "") -> str:
+    return os.environ.get(ENV + key, default).strip()
+
+
+def env_bool(key: str, default: bool) -> bool:
+    raw = os.environ.get(ENV + key)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def env_int(key: str, default: int) -> int:
+    raw = os.environ.get(ENV + key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def env_float(key: str, default: float) -> float:
+    raw = os.environ.get(ENV + key)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def parse_tags(raw: Any) -> list[str]:
+    """逗号分隔字符串 / 列表 → 去空去重保序标签列表。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",")]
+    elif isinstance(raw, (list, tuple, set)):
+        parts = [str(p).strip() for p in raw]
+    else:
+        parts = [str(raw).strip()]
+    out: list[str] = []
+    for p in parts:
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def parse_min_scores(raw: Any) -> dict[str, float] | None:
+    """recall_min_scores → {semantic|keyword|reranker|final: 地板}，非法=无地板。"""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            logger.warning("hindsight: invalid recall_min_scores JSON; floor disabled")
+            return None
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        try:
+            out[str(k)] = float(v)
+        except (TypeError, ValueError):
+            continue
+    return out or None
+
+
+def compile_strip_patterns(raw: Any) -> list[re.Pattern[str]]:
+    """recall_query_strip_patterns：换行/JSON 数组 → 编译正则，坏条目 WARN 跳过。"""
+    patterns: list[str] = []
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if raw.startswith("["):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                raw = []
+        if isinstance(raw, str):
+            patterns = [line.strip() for line in raw.splitlines() if line.strip()]
+    if isinstance(raw, (list, tuple)):
+        patterns = [str(p).strip() for p in raw if str(p).strip()]
+    out: list[re.Pattern[str]] = []
+    for p in patterns:
+        try:
+            out.append(re.compile(p))
+        except re.error as exc:
+            logger.warning("hindsight: bad strip pattern %r skipped: %s", p, exc)
+    return out
+
+
+def strip_query_lines(text: str, patterns: list[re.Pattern[str]]) -> str:
+    """逐行删除命中任一正则的整行（Hermes _strip_query_lines 同语义）。"""
+    if not patterns:
+        return text
+    kept = [ln for ln in text.splitlines() if not any(p.search(ln) for p in patterns)]
+    return "\n".join(kept).strip()
+
+
+def parse_session_context(raw: Any) -> str:
+    """session_context → 拼入 recall query 尾部的会话级上下文串。"""
+    return str(raw or "").strip()
+
+
+# ---------------------------------------------------------------- 配置面
+
+@dataclass
+class HindsightConfig:
+    """SPEC §4.1–4.6 全量键面（embedded 形态豁免项不在内）。"""
+
+    # 连接与身份
+    api_url: str = DEFAULT_API_URL
+    bank_id: str = DEFAULT_BANK_ID
+    bank_id_template: str = DEFAULT_BANK_ID_TEMPLATE
+    api_key: str = ""
+    # 召回线（§4.2）
+    auto_recall: bool = True
+    memory_mode: str = DEFAULT_MEMORY_MODE
+    budget: str = DEFAULT_BUDGET
+    reflect_budget: str = DEFAULT_REFLECT_BUDGET
+    recall_max_tokens: int = DEFAULT_RECALL_MAX_TOKENS
+    recall_max_tokens_mode: str = "fixed"
+    recall_max_input_chars: int = DEFAULT_RECALL_MAX_INPUT_CHARS
+    recall_min_scores: dict[str, float] | None = None
+    recall_types: list[str] = field(default_factory=lambda: ["observation"])
+    recall_tags: list[str] = field(default_factory=list)
+    recall_tags_match: str = DEFAULT_RECALL_TAGS_MATCH
+    recall_exclude_tags: list[str] = field(default_factory=list)
+    recall_prompt_preamble: str = DEFAULT_PROMPT_PREAMBLE
+    recall_query_strip_patterns: list[re.Pattern[str]] = field(default_factory=list)
+    recall_sync: bool = False
+    prefetch_method: str = "recall"
+    prefetch_waits_for_retain: bool = True
+    prefetch_retain_drain_timeout: float = 10.0
+    session_context: str = ""
+    # 落库线（§4.3）
+    auto_retain: bool = True
+    retain_every_n: int = DEFAULT_RETAIN_EVERY_N
+    retain_strategy: str = ""
+    retain_async: bool = True
+    retain_context: str = DEFAULT_RETAIN_CONTEXT
+    retain_user_prefix: str = DEFAULT_RETAIN_USER_PREFIX
+    retain_assistant_prefix: str = DEFAULT_RETAIN_ASSISTANT_PREFIX
+    retain_source: str = ""
+    retain_tags: list[str] = field(default_factory=lambda: parse_tags(DEFAULT_RETAIN_TAGS))
+    observation_scopes: str = DEFAULT_OBSERVATION_SCOPES
+    # 镜像线（§4.4）
+    mirror_builtin_memory: bool = True
+    mirror_to_own_bank: bool = True
+    # 上下文纪律（§4.5）
+    recall_cron: bool = False
+    retain_cron: bool = False
+    retain_kanban: bool = False
+    # 指示器（§4.6）
+    recall_indicator: bool = False
+    retain_indicator: bool = False
+    # 页面工具（§4.1）
+    page_tools: bool = True
+    page_create_tool: bool = False
+
+    @classmethod
+    def from_env(cls, overrides: dict[str, Any] | None = None) -> "HindsightConfig":
+        """env 为基底；*overrides* = 工具 config_fields 表单值（留空继承 env）。"""
+        ov = {k: v for k, v in (overrides or {}).items() if v not in (None, "")}
+        budget = str(ov.get("budget") or env_str("BUDGET", DEFAULT_BUDGET)).lower()
+        if budget not in VALID_BUDGETS:
+            budget = DEFAULT_BUDGET
+        reflect_budget = str(ov.get("reflect_budget") or env_str("REFLECT_BUDGET", "")).lower()
+        if reflect_budget and reflect_budget not in VALID_BUDGETS:
+            reflect_budget = ""
+        mode = str(ov.get("memory_mode") or env_str("MEMORY_MODE", DEFAULT_MEMORY_MODE)).lower()
+        if mode not in VALID_MEMORY_MODES:
+            mode = DEFAULT_MEMORY_MODE
+        tags_match = env_str("RECALL_TAGS_MATCH", DEFAULT_RECALL_TAGS_MATCH)
+        if tags_match not in VALID_TAGS_MATCH:
+            tags_match = DEFAULT_RECALL_TAGS_MATCH
+        types = [t for t in parse_tags(env_str("RECALL_TYPES", "observation")) if t in VALID_FACT_TYPES]
+        prefetch = env_str("PREFETCH_METHOD", "") or env_str("RECALL_PREFETCH_METHOD", "recall")
+        if prefetch not in VALID_PREFETCH_METHODS:
+            prefetch = "recall"
+        scopes = env_str("RETAIN_OBSERVATION_SCOPES", DEFAULT_OBSERVATION_SCOPES)
+        if scopes not in VALID_OBSERVATION_SCOPES:
+            scopes = DEFAULT_OBSERVATION_SCOPES
+        tokens_mode = env_str("RECALL_MAX_TOKENS_MODE", "fixed")
+        if tokens_mode not in VALID_TOKENS_MODES:
+            tokens_mode = "fixed"
+        retain_tags_raw = ov.get("tags")
+        if retain_tags_raw in (None, ""):
+            retain_tags_raw = env_str("RETAIN_TAGS", DEFAULT_RETAIN_TAGS)
+        # RECALL_PROMPT_PREAMBLE 未设时给默认抬头；显式设空串=无抬头（对齐 Hermes）
+        preamble = env_str("RECALL_PROMPT_PREAMBLE", DEFAULT_PROMPT_PREAMBLE)
+        return cls(
+            api_url=str(ov.get("api_url") or env_str("API_URL", DEFAULT_API_URL)).rstrip("/"),
+            bank_id=str(ov.get("bank_id") or env_str("BANK_ID", DEFAULT_BANK_ID)) or DEFAULT_BANK_ID,
+            bank_id_template=env_str("BANK_ID_TEMPLATE", DEFAULT_BANK_ID_TEMPLATE),
+            api_key=str(ov.get("api_key") or env_str("API_KEY", "")),
+            auto_recall=env_bool("AUTO_RECALL", True),
+            memory_mode=mode,
+            budget=budget,
+            reflect_budget=reflect_budget,
+            recall_max_tokens=env_int("RECALL_MAX_TOKENS", DEFAULT_RECALL_MAX_TOKENS),
+            recall_max_tokens_mode=tokens_mode,
+            recall_max_input_chars=env_int("RECALL_MAX_INPUT_CHARS", DEFAULT_RECALL_MAX_INPUT_CHARS),
+            recall_min_scores=parse_min_scores(env_str("RECALL_MIN_SCORES", "")),
+            recall_types=types,
+            recall_tags=parse_tags(env_str("RECALL_TAGS", "")),
+            recall_tags_match=tags_match,
+            recall_exclude_tags=parse_tags(env_str("RECALL_EXCLUDE_TAGS", "")),
+            recall_prompt_preamble=preamble,
+            recall_query_strip_patterns=compile_strip_patterns(env_str("RECALL_QUERY_STRIP_PATTERNS", "")),
+            recall_sync=env_bool("RECALL_SYNC", False),
+            prefetch_method=prefetch,
+            prefetch_waits_for_retain=env_bool("PREFETCH_WAITS_FOR_RETAIN", True),
+            prefetch_retain_drain_timeout=env_float("PREFETCH_RETAIN_DRAIN_TIMEOUT", 10.0),
+            session_context=parse_session_context(env_str("SESSION_CONTEXT", "")),
+            auto_retain=env_bool("AUTO_RETAIN", True),
+            retain_every_n=env_int("RETAIN_EVERY_N", DEFAULT_RETAIN_EVERY_N),
+            retain_strategy=env_str("RETAIN_STRATEGY", ""),
+            retain_async=env_bool("RETAIN_ASYNC", True),
+            retain_context=env_str("RETAIN_CONTEXT", DEFAULT_RETAIN_CONTEXT),
+            retain_user_prefix=env_str("RETAIN_USER_PREFIX", DEFAULT_RETAIN_USER_PREFIX),
+            retain_assistant_prefix=env_str("RETAIN_ASSISTANT_PREFIX", DEFAULT_RETAIN_ASSISTANT_PREFIX),
+            retain_source=env_str("RETAIN_SOURCE", ""),
+            retain_tags=parse_tags(retain_tags_raw),
+            observation_scopes=scopes,
+            mirror_builtin_memory=env_bool("MIRROR_BUILTIN_MEMORY", True),
+            mirror_to_own_bank=env_bool("MIRROR_TO_OWN_BANK", True),
+            recall_cron=env_bool("RECALL_CRON", False),
+            retain_cron=env_bool("RETAIN_CRON", False),
+            retain_kanban=env_bool("RETAIN_KANBAN", False),
+            recall_indicator=env_bool("RECALL_INDICATOR", False),
+            retain_indicator=env_bool("RETAIN_INDICATOR", False),
+            page_tools=env_bool("PAGE_TOOLS", True),
+            page_create_tool=env_bool("PAGE_CREATE_TOOL", False),
+        )
+
+
+# ---------------------------------------------------------------- 客户端
+
+class HindsightClient:
+    """Hindsight v1 REST 异步客户端 —— fail-soft，永不向调用方抛异常。"""
+
+    def __init__(self, config: HindsightConfig, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.config = config
+        self._transport = transport
+        self._clients: dict[int, httpx.AsyncClient] = {}
+        self._lock = threading.Lock()
+        self._degraded = False  # 401/403 后进入无记忆模式
+        self._degrade_logged = False
+        self.pending_retains = 0  # 队列在途计数，供 prefetch_waits_for_retain 消费
+
+    @property
+    def degraded(self) -> bool:
+        return self._degraded
+
+    def bank_for_agent(self, agent_id: str) -> str:
+        """bank_id_template 展开 {agent_id}（镜像线 per-agent bank 用）。"""
+        try:
+            bank = self.config.bank_id_template.format(agent_id=agent_id)
+        except (KeyError, IndexError):
+            bank = self.config.bank_id
+        return bank.strip() or self.config.bank_id
+
+    # ------------------------------------------------------------ 底层
+
+    def _client(self) -> httpx.AsyncClient:
+        loop_key = id(asyncio.get_running_loop())
+        with self._lock:
+            client = self._clients.get(loop_key)
+            if client is None or client.is_closed:
+                headers = {"content-type": "application/json"}
+                if self.config.api_key:
+                    headers["authorization"] = f"Bearer {self.config.api_key}"
+                client = httpx.AsyncClient(
+                    base_url=self.config.api_url,
+                    timeout=httpx.Timeout(TIMEOUT_RETAIN, connect=TIMEOUT_CONNECT, pool=TIMEOUT_CONNECT),
+                    headers=headers,
+                    transport=self._transport,
+                )
+                self._clients[loop_key] = client
+            return client
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Any = None,
+        params: dict[str, Any] | None = None,
+        read_timeout: float = TIMEOUT_RETAIN,
+        backoff: tuple[float, ...] = (),
+    ) -> Any:
+        """401/403→降级；429→退避重试；其余故障→WARN+None。永不抛。"""
+        if self._degraded:
+            return None
+        client = self._client()
+        attempt = 0
+        while True:
+            try:
+                resp = await client.request(
+                    method,
+                    path,
+                    json=body,
+                    params=params,
+                    timeout=httpx.Timeout(read_timeout, connect=TIMEOUT_CONNECT, pool=TIMEOUT_CONNECT),
+                )
+            except (httpx.HTTPError, OSError) as exc:
+                logger.warning("hindsight: %s %s failed: %s", method, path, exc)
+                return None
+            if resp.status_code in (401, 403):
+                self._degraded = True
+                if not self._degrade_logged:
+                    self._degrade_logged = True
+                    logger.warning(
+                        "hindsight: auth rejected (HTTP %d) — degrading to no-memory mode", resp.status_code
+                    )
+                return None
+            if resp.status_code == 429 and attempt < len(backoff):
+                await asyncio.sleep(backoff[attempt])
+                attempt += 1
+                continue
+            if resp.status_code >= 400:
+                logger.warning("hindsight: %s %s -> HTTP %d %s", method, path, resp.status_code, resp.text[:200])
+                return None
+            try:
+                return resp.json()
+            except (json.JSONDecodeError, ValueError):
+                logger.warning("hindsight: %s %s returned non-JSON", method, path)
+                return None
+
+    @staticmethod
+    def _bank_path(bank_id: str, suffix: str) -> str:
+        return f"/v1/default/banks/{quote(bank_id, safe='')}/{suffix}"
+
+    # ------------------------------------------------------------ API
+
+    async def health(self) -> bool:
+        data = await self._request("GET", "/health", read_timeout=TIMEOUT_CONNECT)
+        return isinstance(data, dict) and data.get("status") == "healthy"
+
+    async def retain(
+        self,
+        bank_id: str,
+        *,
+        content: str,
+        context: str | None = None,
+        tags: list[str] | None = None,
+        document_id: str | None = None,
+        timestamp: str | None = None,
+        occurred_at: str | None = None,
+        metadata: dict[str, str] | None = None,
+        strategy: str | None = None,
+        observation_scopes: str | list[list[str]] | None = None,
+        update_mode: str | None = None,
+    ) -> bool:
+        """POST 单条记忆（items 数组包一层）。返回是否受理（200/201）。"""
+        return await self.retain_batch(
+            bank_id,
+            [
+                {
+                    "content": content,
+                    "context": context,
+                    "tags": list(tags or []),
+                    "document_id": document_id,
+                    "timestamp": timestamp,
+                    "occurred_at": occurred_at,
+                    "metadata": metadata,
+                    "strategy": strategy,
+                    "observation_scopes": observation_scopes,
+                    "update_mode": update_mode,
+                }
+            ],
+        )
+
+    async def retain_batch(self, bank_id: str, items: list[dict[str, Any]], *, async_: bool = True) -> bool:
+        """POST /memories {"items":[...], "async":bool}；实测 items 形态（见模块 docstring）。"""
+        if not items:
+            return True
+        payload = {"items": [{k: v for k, v in it.items() if v not in (None, "", [])} for it in items], "async": async_}
+        data = await self._request(
+            "POST", self._bank_path(bank_id, "memories"), body=payload, read_timeout=TIMEOUT_RETAIN
+        )
+        return isinstance(data, dict) and bool(data.get("success", True))
+
+    async def recall(
+        self,
+        bank_id: str,
+        query: str,
+        *,
+        budget: str | None = None,
+        max_tokens: int | None = None,
+        tags: list[str] | None = None,
+        tags_match: str | None = None,
+        min_scores: dict[str, float] | None = None,
+        types: list[str] | None = None,
+        include: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """语义召回；None=失败/降级，[]=无结果。结果含 text/scores/tags。"""
+        body: dict[str, Any] = {"query": query, "budget": budget or self.config.budget}
+        if max_tokens:
+            body["max_tokens"] = int(max_tokens)
+        if tags:
+            body["tags"] = list(tags)
+            body["tags_match"] = tags_match or self.config.recall_tags_match
+        if min_scores:
+            body["min_scores"] = dict(min_scores)
+        if types:
+            body["types"] = list(types)
+        if include:
+            body["include"] = dict(include)
+        data = await self._request(
+            "POST", self._bank_path(bank_id, "memories/recall"), body=body, read_timeout=TIMEOUT_RECALL
+        )
+        if not isinstance(data, dict):
+            return None
+        results = data.get("results")
+        return [r for r in results if isinstance(r, dict) and r.get("text")] if isinstance(results, list) else []
+
+    async def reflect(
+        self,
+        bank_id: str,
+        query: str,
+        *,
+        budget: str | None = None,
+        max_tokens: int | None = None,
+        context: str | None = None,
+        tags: list[str] | None = None,
+        tags_match: str | None = None,
+    ) -> str | None:
+        """跨记忆合成推理；90s 超时，429 指数退避重试 2 次。"""
+        body: dict[str, Any] = {"query": query, "budget": budget or self.config.reflect_budget or self.config.budget}
+        if max_tokens:
+            body["max_tokens"] = int(max_tokens)
+        if context:
+            body["context"] = context
+        if tags:
+            body["tags"] = list(tags)
+            body["tags_match"] = tags_match or self.config.recall_tags_match
+        data = await self._request(
+            "POST",
+            self._bank_path(bank_id, "reflect"),
+            body=body,
+            read_timeout=TIMEOUT_REFLECT,
+            backoff=REFLECT_429_BACKOFF,
+        )
+        if isinstance(data, dict):
+            text = data.get("text")
+            if isinstance(text, str):
+                return text
+            # 审计/附加字段随结果一并回传（memory_reflect audit=true）
+            extras = {k: v for k, v in data.items() if k != "text"}
+            if extras:
+                return json.dumps({"text": "", "audit": extras}, ensure_ascii=False, default=str)
+        return None
+
+    # ------------------------------------------------------------ pages
+
+    async def pages_search(self, bank_id: str, q: str, *, limit: int = 5, tags: list[str] | None = None) -> list[dict] | None:
+        params: dict[str, Any] = {"q": q, "limit": max(1, min(int(limit), 20))}
+        if tags:
+            params["tags"] = ",".join(tags)
+        data = await self._request("GET", self._bank_path(bank_id, "pages/search"), params=params, read_timeout=TIMEOUT_RECALL)
+        if isinstance(data, dict) and isinstance(data.get("results"), list):
+            return data["results"]
+        return None
+
+    async def pages_tree(self, bank_id: str, *, detail: str = "basic") -> list[dict] | None:
+        data = await self._request(
+            "GET", self._bank_path(bank_id, "pages/tree"), params={"detail": detail}, read_timeout=TIMEOUT_RECALL
+        )
+        return data["roots"] if isinstance(data, dict) and isinstance(data.get("roots"), list) else None
+
+    async def page_create(self, bank_id: str, *, name: str, source_query: str, tags: list[str] | None = None) -> dict | None:
+        body: dict[str, Any] = {"name": name, "source_query": source_query}
+        if tags:
+            body["tags"] = list(tags)
+        data = await self._request("POST", self._bank_path(bank_id, "pages"), body=body, read_timeout=TIMEOUT_RETAIN)
+        return data if isinstance(data, dict) and data.get("page_id") else None
+
+    async def stats(self, bank_id: str) -> dict | None:
+        data = await self._request("GET", self._bank_path(bank_id, "stats"), read_timeout=TIMEOUT_RECALL)
+        return data if isinstance(data, dict) and data.get("bank_id") else None
+
+    # ------------------------------------------------------------ 生命周期
+
+    async def aclose(self) -> None:
+        with self._lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            try:
+                await client.aclose()
+            except Exception:  # pragma: no cover
+                pass
+
+
+# ---------------------------------------------------------------- 单例
+
+_INSTANCE: HindsightClient | None = None
+_INSTANCE_LOCK = threading.Lock()
+
+
+def get_client(overrides: dict[str, Any] | None = None, *, transport: httpx.AsyncBaseTransport | None = None) -> HindsightClient:
+    """进程级客户端单例（连接池/降级状态共享）；*overrides* 仅首次构造生效。"""
+    global _INSTANCE
+    with _INSTANCE_LOCK:
+        if _INSTANCE is None:
+            _INSTANCE = HindsightClient(HindsightConfig.from_env(overrides), transport=transport)
+        return _INSTANCE
+
+
+def reset_client_for_tests() -> None:
+    global _INSTANCE
+    with _INSTANCE_LOCK:
+        _INSTANCE = None

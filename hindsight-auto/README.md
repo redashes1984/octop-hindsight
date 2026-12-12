@@ -1,0 +1,195 @@
+# hindsight-auto — Octop 自动记忆 hook 插件（Hindsight 后端）
+
+kind: `hook` · priority 60 · 后端：Hindsight API（默认**官方云**
+`https://api.hindsight.ai`，自托管显式设 `HINDSIGHT_API_URL`）。
+功能等价于 Hermes hindsight 插件 2.0.0 的自动记忆线。与 `hindsight-tools`
+共读同一份 `HINDSIGHT_*` 环境变量（共享代码 `hindsight_client.py` 两包各带
+一份，sha256 一致）。
+tested with: **Octop 1.0.3b9+** / **Hindsight API 1.3.2**（自托管实测）与官方云 v1 路由。
+
+## 安装（三步）
+
+```bash
+octop plugin install ./dist/hindsight-auto     # 1. 安装（或 ZIP）
+export HINDSIGHT_API_KEY="<你的组织 key>"       # 2. 云模式；自托管见下
+#    重启 Octop gateway / 新会话生效            # 3.
+```
+
+**自托管**：`export HINDSIGHT_API_URL="http://<your-host>:8888"`（后端开租户
+鉴权时再设 `HINDSIGHT_API_KEY`）。零密钥入包。
+
+## 行为
+
+1. **自动召回**：`awrap_model_call` 取最后一条 user 消息 → 清洗 `<image>` 占位
+   → `RECALL_QUERY_STRIP_PATTERNS` 正则剥行 → 截断 `RECALL_MAX_INPUT_CHARS` →
+   拼 `SESSION_CONTEXT` → 同步召回（thread 首轮强制同步；turn 内 memo 去重，
+   tool 续跑零网络）→ 以 **SystemMessage** 追加注入块：
+
+   ```
+   <hindsight-memory context="memories recalled for this query">
+   [{"text":…,"score":…,"type":…,"tags":[…]}]
+   </hindsight-memory>
+   ```
+
+   块抬头文案 = `RECALL_PROMPT_PREAMBLE`。
+2. **自动落库**：`aafter_model` 只认回合收尾（最终无 tool_calls 的 AIMessage）；
+   每 `RETAIN_EVERY_N` 回合攒批 → 进程内 asyncio 队列 → 后台 writer
+   `POST /memories {"items":[…]}`（fire-and-forget，失败 1s 重试 1 次）；
+   `document_id = octop-{agent_id}-{thread_id}` 稳定复用（后端 append 语义，
+   Hindsight ≥0.5.0）。`RETAIN_ASYNC=false` 时同步落库。进程退出 atexit 尽力
+   flush（5s 超时 WARN 丢弃）。
+3. **镜像线**：拦截内置 `memory_save` 工具的成功调用 → 转 retain
+   （context=`built-in memory mirror`，标签 `mirror:octop`）。
+   `MIRROR_TO_OWN_BANK=true`（默认）写 `BANK_ID_TEMPLATE` 展开的 per-agent
+   bank，false 写全局 `HINDSIGHT_BANK_ID`。
+4. **上下文纪律**：cron 会话默认跳召回+跳落库（`RECALL_CRON`/`RETAIN_CRON`
+   开启）；子专家会话只读（recall 放行、retain 禁写，`RETAIN_KANBAN=true`
+   放开）。识别取法：`cron_job_id` 存在，或 `thread_id`/`session_id` 以
+   `cron-` 前缀开头（Octop gateway 命名约定）；`agent_id` 以 `worker-` 前缀
+   开头、`subagent=true` 或存在 `parent_thread_id` → 子专家。取不到标记一律
+   按 primary 处理。
+5. **指示器**：`RECALL_INDICATOR`/`RETAIN_INDICATOR` 开启后，注入/排队时各打
+   一条 `logging.info`，带 👁 字形计数（`👁 recalled 34 memories` /
+   `👁 queued 2 turns for memory`）。默认关。
+
+## 配置矩阵（env，前缀 `HINDSIGHT_`，两包共读）
+
+### 连接与身份
+
+| 键 | 默认 | 作用 | 示例 |
+|---|---|---|---|
+| API_URL | `https://api.hindsight.ai` | 后端地址；发行默认云，自托管必显式设置 | `http://<your-host>:8888` |
+| BANK_ID | `octop` | 全局记忆库 | `octop-prod` |
+| BANK_ID_TEMPLATE | `octop-{agent_id}` | 多专家按 agent 分库模板（镜像线消费） | `octop-{agent_id}` |
+| API_KEY | （空） | Bearer；云必填，自托管选填 | `hs_…` |
+
+### 自动召回线
+
+| 键 | 默认 | 作用 | 示例 |
+|---|---|---|---|
+| AUTO_RECALL | `true` | 自动召回总开关 | `false` |
+| MEMORY_MODE | `tools` | `context`=仅注入（tools 包注册 0 工具） | `context` |
+| BUDGET | `mid` | 召回预算 low/mid/high 直传后端 | `high` |
+| REFLECT_BUDGET | 跟随 BUDGET | reflect 专用预算 | `low` |
+| RECALL_MAX_TOKENS | `4096` | 召回 token 预算 | `8192` |
+| RECALL_MAX_TOKENS_MODE | `fixed` | `per_message`=按单消息均分份额 | `per_message` |
+| RECALL_MAX_INPUT_CHARS | `800` | 查询截断长度 | `500` |
+| RECALL_MIN_SCORES | （空） | JSON 分数地板（服务端过滤） | `{"semantic":0.3}` |
+| RECALL_TYPES | `observation` | 事实类型过滤（逗号分隔） | `observation,world` |
+| RECALL_TAGS | （空） | 召回标签过滤 | `user,proj` |
+| RECALL_TAGS_MATCH | `any` | any/all/any_strict/all_strict/exact/none | `all` |
+| RECALL_EXCLUDE_TAGS | （空） | 客户端剔除带任一该标签的结果（留库不删） | `internal` |
+| RECALL_PROMPT_PREAMBLE | 内置英文抬头 | 注入块文案 | `长期记忆：` |
+| RECALL_QUERY_STRIP_PATTERNS | （空） | 每行一条正则，命中行从查询剥离 | `^Boilerplate:.*` |
+| RECALL_SYNC | `false` | true=关闭后台预取、全部同步召回 | `true` |
+| PREFETCH_METHOD | `recall` | recall/reflect/paginated/link_budget | `reflect` |
+| PREFETCH_WAITS_FOR_RETAIN | `true` | 召回前等本地落库队列排空 | `false` |
+| PREFETCH_RETAIN_DRAIN_TIMEOUT | `10.0` | 上述等待秒数 | `5` |
+| SESSION_CONTEXT | （空） | 会话级上下文串拼入查询 | `项目: Octop` |
+
+### 自动落库线
+
+| 键 | 默认 | 作用 | 示例 |
+|---|---|---|---|
+| AUTO_RETAIN | `true` | 自动落库总开关 | `false` |
+| RETAIN_EVERY_N | `1` | 每 N 回合攒批落库 | `4` |
+| RETAIN_STRATEGY | （空） | item.strategy 透传后端 | `conversation` |
+| RETAIN_ASYNC | `true` | false=同步落库 | `true` |
+| RETAIN_CONTEXT | `conversation between Octop Agent and the User` | 转写上下文标签，支持 {agent_id}/{thread_id}/{n} | `conv {agent_id}` |
+| RETAIN_USER_PREFIX | `User` | 转写行前缀 | `U` |
+| RETAIN_ASSISTANT_PREFIX | `Assistant` | 转写行前缀 | `A` |
+| RETAIN_SOURCE | （空） | 非空时 item.metadata.source 标注来源 | `octop-plugin` |
+| RETAIN_TAGS | `octop` | 基础标签（与 per-call 合并非覆盖） | `octop,team` |
+| RETAIN_OBSERVATION_SCOPES | `shared` | 观察合并范围 per_tag/combined/all_combinations/shared | `combined` |
+
+### 镜像 / 纪律 / 指示器 / 门控
+
+| 键 | 默认 | 作用 | 示例 |
+|---|---|---|---|
+| MIRROR_BUILTIN_MEMORY | `true` | 内置 memory_save 写入镜像进 bank | `false` |
+| MIRROR_TO_OWN_BANK | `true` | 镜像写 per-agent bank（模板展开） | `false` |
+| RECALL_CRON | `false` | cron 会话是否自动召回 | `true` |
+| RETAIN_CRON | `false` | cron 会话是否自动落库 | `true` |
+| RETAIN_KANBAN | `false` | 子专家写许可（false=只读） | `true` |
+| RECALL_INDICATOR | `false` | 注入时 INFO 日志 👁 计数行 | `true` |
+| RETAIN_INDICATOR | `false` | 落库排队时 INFO 日志 👁 计数行 | `true` |
+| PAGE_TOOLS | `true` | tools 包注册 pages 工具 | `false` |
+| PAGE_CREATE_TOOL | `false` | tools 包注册建页工具 | `true` |
+
+## 故障降级行为
+
+任何后端故障（含 401/403 → 无记忆模式）= WARN 日志 + 静默跳过，绝不向 harness
+抛异常打断对话；注入缺失时该轮按无记忆正常进行。
+
+## 隐私声明
+
+对话转写与召回查询只流向你配置的 `HINDSIGHT_API_URL`。默认值指向 **Hindsight
+官方云（api.hindsight.ai，Vectorize 运营）**——自动落库意味着对话内容持续进入
+云端记忆库，敏感环境请务必自托管或设 `AUTO_RETAIN=false`。本插件不收集遥测，
+包内零密钥。
+
+## 范围说明
+
+- 不做 embedded 形态（`llm_*`、`port_health_grace_timeout` 豁免）。
+- `PREFETCH_METHOD=paginated|link_budget`：REST /recall 无分页游标，实现为
+  max_tokens 上限 / include 展开的等价语义。
+- 镜像线只拦截 `memory_save` 工具调用（插件层可见面）；harness 内置 atom 直写
+  路径不经工具调用，无法在插件层 hook。
+- `prefetch_waits_for_retain` 等本地队列排空（服务端抽取 operation 追踪留 v0.2）。
+
+## 测试
+
+```bash
+cd hindsight-auto && pytest        # 33 项，全离线 mock
+```
+
+---
+
+# hindsight-auto (English)
+
+Automatic long-term memory for every Octop agent turn — recall injection
+before the model call, batched capture after, built-in-memory mirroring —
+backed by the Hindsight API (default: **official cloud**
+`https://api.hindsight.ai`; set `HINDSIGHT_API_URL` for self-hosted). Kind
+`hook`, middleware priority 60. Shares the `HINDSIGHT_*` environment surface
+with `hindsight-tools` (identical `hindsight_client.py` in both packages).
+Tested with **Octop 1.0.3b9+** / **Hindsight API 1.3.2**.
+
+**Install (3 steps)**: ① `octop plugin install ./dist/hindsight-auto` (or the
+0.1.0 ZIP). ② Configure — cloud: `export HINDSIGHT_API_KEY="<your organisation
+key>"`; self-hosted: `export HINDSIGHT_API_URL="http://<your-host>:8888"`
+(plus `HINDSIGHT_API_KEY` when tenant auth is on). ③ Restart the gateway.
+
+**Behaviour**: on every new user turn the middleware recalls with the last
+user message (after `<image>` cleanup, `RECALL_QUERY_STRIP_PATTERNS` line
+stripping, `RECALL_MAX_INPUT_CHARS` truncation, `SESSION_CONTEXT` append) and
+appends a `SystemMessage` block
+`<hindsight-memory context="memories recalled for this query">[JSON]</hindsight-memory>`;
+first model call of a thread recalls synchronously, tool-continuation steps
+replay from the memo (zero network). After each finished turn (final
+tool-call-free AIMessage) the user/assistant pair is buffered and every
+`RETAIN_EVERY_N` turns flushed to `POST /memories` from a dedicated writer
+thread (asyncio queue, fire-and-forget, one 1 s retry, stable
+`document_id = octop-{agent_id}-{thread_id}` append semantics, best-effort
+atexit flush with a 5 s WARN bound). Successful `memory_save` built-in tool
+calls are mirrored into the bank (context `built-in memory mirror`, tag
+`mirror:octop`) — per-agent bank via `BANK_ID_TEMPLATE` when
+`MIRROR_TO_OWN_BANK=true` (default). Cron sessions skip recall/retain by
+default (`RECALL_CRON`/`RETAIN_CRON` opt-in); subagent sessions are read-only
+(`RETAIN_KANBAN=true` grants write). Session classification reads
+`cron_job_id`, `cron-` thread/session prefixes, `worker-` agent prefixes,
+`subagent=true`, `parent_thread_id`; unknown markers = primary. Indicators
+(`RECALL_INDICATOR`/`RETAIN_INDICATOR`, off by default) log `👁` count lines.
+The full bilingual key matrix is in the Chinese section above.
+
+**Failure behaviour**: 401/403 degrade the process to no-memory mode silently
+(one WARN, zero further requests); all other backend faults log a WARN and
+skip injection/capture. The middleware never raises into the harness.
+
+**Privacy**: transcripts and recall queries flow only to the
+`HINDSIGHT_API_URL` you configure. The default is the Hindsight official cloud
+(api.hindsight.ai, operated by Vectorize) — auto-capture continuously ships
+conversation content there, so self-host or set `AUTO_RETAIN=false` for
+sensitive environments. No telemetry, no credentials in the package.
+
+Run `pytest` inside the package for the 33-test offline suite.

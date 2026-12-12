@@ -1,0 +1,625 @@
+"""hindsight-auto — Octop 标准 hook 插件：全量自动记忆（SPEC §4.2–§4.6）。
+
+与官方 octop_harness.middleware.memory.MemoryMiddleware 同构的三钩子
+(awrap_model_call / abefore_model / aafter_model)，后端 = Hindsight REST。
+
+- §4.2 自动召回线：auto_recall / memory_mode / budget / recall_max_tokens(_mode) /
+  recall_min_scores / recall_types / recall_tags(_match) / recall_exclude_tags /
+  recall_prompt_preamble / recall_query_strip_patterns / recall_sync /
+  prefetch_method / prefetch_waits_for_retain / prefetch_retain_drain_timeout /
+  session_context。首条消息即时召回 = thread 首轮在 awrap_model_call 内同步 await。
+  注入姿势 = SystemMessage 追加（<hindsight-memory context=...>JSON数组</...>）。
+- §4.3 自动落库线：auto_retain / retain_every_n / retain_strategy / retain_async
+  (默认 true，fire-and-forget + 1s 重试 1 次) / retain_context / retain_user_prefix
+  / retain_assistant_prefix / retain_source / retain_tags / observation_scopes /
+  document_id=octop-{agent_id}-{thread_id} 稳定复用；asyncio 队列 + atexit flush
+  （5s 超时 WARN）。
+- §4.4 镜像线：mirror_builtin_memory / mirror_to_own_bank —— awrap_tool_call 拦
+  内置 memory_save 成功调用 → retain（context="built-in memory mirror"，
+  标签 mirror:octop；own_bank 态写 bank_id_template 展开的 per-agent bank）。
+- §4.5 上下文纪律：recall_cron / retain_cron（cron 会话默认双跳）、retain_kanban
+  （子专家只读：retain 禁写、recall 放行）。识别取法见 _classify_session 的
+  # 注释（钉死）。取不到标记按 primary。
+- §4.6 指示器：recall_indicator / retain_indicator（默认关）= logging.info 带
+  👁 字形计数行（"👁 recalled N memories" / "👁 queued N turns for memory"）。
+
+纪律（SPEC §6）：任何后端故障/内部异常 = WARN + 静默降级，绝不向 harness 抛出；
+全异步 httpx（共享 hindsight_client）；配置全走 HINDSIGHT_* env（两包共读）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import hashlib
+import json
+import logging
+import threading
+from collections import OrderedDict
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Callable
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+
+from hindsight_client import HindsightConfig, get_client, strip_query_lines
+
+if TYPE_CHECKING:
+    from langchain.agents.middleware.types import ModelRequest, ToolCallRequest
+    from octop_harness.plugins import PluginContext
+
+logger = logging.getLogger("octop.hindsight.auto")
+
+_STOP = object()  # writer 队列哨兵
+
+_MEMO_CAP = 64          # 注入 memo 上限（turn 内去重 + 预取缓存）
+_MAX_BATCH_ITEMS = 32   # 单次批量 retain 的条目上限
+_IMAGE_PLACEHOLDER = "<image>"  # 注入前清洗的多模态占位符
+# prefetch_method → recall include 选项：link_budget 要回链预算相关上下文
+_INCLUDE_BY_METHOD = {"link_budget": {"entities": True}, "paginated": {}}
+
+
+def _extract_messages(state: Any) -> list[BaseMessage]:
+    """Best-effort extraction of the ``messages`` list from agent state."""
+    if state is None:
+        return []
+    if isinstance(state, dict):
+        return list(state.get("messages", []) or [])
+    return list(getattr(state, "messages", []) or [])
+
+
+def _get_configurable(runtime: Any) -> dict[str, Any]:
+    """Read the current graph run's configurable dict.
+
+    与官方 memory.py 同名函数一致的三级优先：langgraph get_config() →
+    runtime.config["configurable"] → runtime.configurable。
+    """
+    try:
+        from langgraph.config import get_config
+
+        config = get_config()
+        if isinstance(config, dict):
+            configurable = config.get("configurable")
+            if isinstance(configurable, dict) and configurable:
+                return configurable
+    except (RuntimeError, ImportError):
+        pass
+    if runtime is None:
+        return {}
+    runtime_config = getattr(runtime, "config", None)
+    if isinstance(runtime_config, dict):
+        configurable = runtime_config.get("configurable")
+        if isinstance(configurable, dict):
+            return configurable
+    configurable = getattr(runtime, "configurable", None)
+    return configurable if isinstance(configurable, dict) else {}
+
+
+def _message_text(msg: Any) -> str:
+    """LangChain 消息 content（str / 多模态 list）→ 纯文本。"""
+    content = getattr(msg, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+def _classify_session(configurable: dict[str, Any]) -> str:
+    """会话类型识别（SPEC §4.5）→ "cron" | "subagent" | "primary"。
+
+    # 取法钉死（Octop 侧标记约定，识别不到一律 primary）：
+    #   cron:     configurable["cron_job_id"] 存在，或 thread_id/session_id
+    #             以 "cron-" 前缀开头（octop gateway 对 cron 触发会话的 thread
+    #             命名约定；README 同步注明）。
+    #   subagent: configurable["subagent"]=True / ["parent_thread_id"] 存在 /
+    #             agent_id 以 "worker-" 前缀开头（多专家 worker 命名约定）。
+    """
+    thread = str(configurable.get("thread_id") or "")
+    session = str(configurable.get("session_id") or "")
+    agent = str(configurable.get("agent_id") or "")
+    if configurable.get("cron_job_id") or thread.startswith("cron-") or session.startswith("cron-"):
+        return "cron"
+    if (
+        configurable.get("subagent") in (True, "true", "1")
+        or configurable.get("parent_thread_id")
+        or agent.startswith("worker-")
+    ):
+        return "subagent"
+    return "primary"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class HindsightMiddleware(AgentMiddleware[Any, Any]):
+    """Auto-recall + auto-capture + builtin-memory mirror for Hindsight REST."""
+
+    @property
+    def name(self) -> str:
+        """Distinct name to avoid collision with the harness MemoryMiddleware."""
+        return "HindsightAutoMemoryMiddleware"
+
+    def __init__(self, *, config: HindsightConfig | None = None, client: Any | None = None) -> None:
+        super().__init__()
+        self._client = client if client is not None else get_client()
+        self._config = config or getattr(self._client, "config", None) or HindsightConfig.from_env()
+        self._cursors: dict[int, int] = {}  # 线程 id → before_model 消息数快照
+        self._turn_counts: dict[str, int] = {}
+        self._buffers: dict[str, list[str]] = {}
+        self._prefetched: set[str] = set()  # 已后台预取的查询 key（recall_sync=false）
+        self._memo: OrderedDict[str, str] = OrderedDict()  # 查询 key → 注入块
+        self._state_lock = threading.Lock()
+        # writer：专用事件循环 + daemon 线程，承载 asyncio 队列与 atexit flush
+        self._loop = asyncio.new_event_loop()
+        self._queue: asyncio.Queue | None = None
+        self._thread = threading.Thread(target=self._writer_main, name="hindsight-flush", daemon=True)
+        self._thread.start()
+        atexit.register(self._atexit_flush)  # 构造即挂，退出尽力清空队列
+
+    # ------------------------------------------------------------------
+    # 钩子（结构对齐官方 MemoryMiddleware L522/L599/L602）
+    # ------------------------------------------------------------------
+
+    def before_model(self, state: Any, runtime: Any) -> None:
+        """Snapshot the message count so after_model sees only this turn."""
+        try:
+            self._cursors[threading.get_ident()] = len(_extract_messages(state))
+        except Exception:  # pragma: no cover - 永不打断用户回合
+            logger.warning("HindsightMiddleware before_model failed", exc_info=True)
+        return None
+
+    async def abefore_model(self, state: Any, runtime: Any) -> None:
+        return self.before_model(state, runtime)
+
+    def wrap_model_call(self, request: "ModelRequest", handler: Callable[["ModelRequest"], Any]) -> Any:
+        """同步路径只重放 memo 中的注入块，不发网络请求。"""
+        return handler(self._replay_from_memo(request))
+
+    async def awrap_model_call(self, request: "ModelRequest", handler: Callable[["ModelRequest"], Any]) -> Any:
+        """Auto-recall injection (§4.2). Never raises."""
+        try:
+            request = await self._inject_recall(request, runtime=None)
+        except Exception:  # pragma: no cover - 永不打断用户回合
+            logger.warning("HindsightMiddleware awrap_model_call failed", exc_info=True)
+        return await handler(request)
+
+    def after_model(self, state: Any, runtime: Any) -> None:
+        """Capture + batch-retain the finished turn (§4.3). Never raises."""
+        try:
+            self._capture(state, runtime)
+        except Exception:  # pragma: no cover
+            logger.warning("HindsightMiddleware after_model failed", exc_info=True)
+
+    async def aafter_model(self, state: Any, runtime: Any) -> None:
+        self.after_model(state, runtime)
+
+    # ------------------------------------------------------------ §4.4 镜像线
+
+    def wrap_tool_call(self, request: "ToolCallRequest", handler: Callable[["ToolCallRequest"], Any]) -> Any:
+        return handler(request)  # 同步路径不做网络镜像（镜像在 async 路径）
+
+    async def awrap_tool_call(self, request: "ToolCallRequest", handler: Callable[["ToolCallRequest"], Any]) -> Any:
+        """拦截内置 memory_save 的成功调用 → 转 retain（SPEC §4.4）。"""
+        result = await handler(request)
+        try:
+            await self._mirror_builtin(request, result)
+        except Exception:  # pragma: no cover - 镜像失败不影响工具结果
+            logger.warning("HindsightMiddleware mirror failed", exc_info=True)
+        return result
+
+    async def _mirror_builtin(self, request: "ToolCallRequest", result: Any) -> None:
+        cfg = self._config
+        if not cfg.mirror_builtin_memory or self._client.degraded:
+            return
+        call = getattr(request, "tool_call", None) or {}
+        if call.get("name") != "memory_save":
+            return
+        # 工具返回含 error 字段视为写失败，不镜像
+        content = getattr(result, "content", result)
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
+        if '"error"' in text[:400]:
+            return
+        args = call.get("args") or {}
+        fact = str(args.get("content") or "").strip()
+        if not fact:
+            return
+        topic = str(args.get("topic") or "").strip()
+        kind = str(args.get("kind") or "").strip()
+        # mirror_to_own_bank=true → 各 agent 自己的 bank（模板展开 {agent_id}）
+        configurable = _get_configurable(getattr(request, "runtime", None))
+        agent_id = str(configurable.get("agent_id") or "default")
+        bank = self._client.bank_for_agent(agent_id) if cfg.mirror_to_own_bank else cfg.bank_id
+        tags = list(dict.fromkeys(["mirror:octop"] + cfg.retain_tags))
+        body = f"[{kind}] {fact}" if kind else fact
+        if topic:
+            body = f"({topic}) {body}"
+        self._enqueue({
+            "content": body,
+            "context": "built-in memory mirror",
+            "tags": tags,
+            "bank": bank,
+            "document_id": f"octop-{agent_id}-mirror",
+            "timestamp": _now_iso(),
+        }, indicator=f"mirrored built-in memory to bank {bank}")
+
+    # ------------------------------------------------------------------
+    # §4.2 自动召回线
+    # ------------------------------------------------------------------
+
+    def _last_human_index(self, messages: list[Any]) -> int:
+        for i in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[i], HumanMessage):
+                return i
+        return -1
+
+    def _build_query(self, raw: str) -> str:
+        """注入前清洗：去 <image> 占位 → strip 正则剥行 → 截断 → 拼会话上下文。"""
+        cfg = self._config
+        text = raw.replace(_IMAGE_PLACEHOLDER, " ")
+        text = strip_query_lines(text, cfg.recall_query_strip_patterns)
+        if cfg.recall_max_input_chars and len(text) > cfg.recall_max_input_chars:
+            text = text[: cfg.recall_max_input_chars]
+        if cfg.session_context:
+            text = f"{text}\n{cfg.session_context}".strip()
+        return text.strip()
+
+    def _recall_body(self) -> dict[str, Any]:
+        """recall 请求参数（budget/类型/标签/地板/tokens 按 mode）。"""
+        cfg = self._config
+        max_tokens = cfg.recall_max_tokens
+        if cfg.recall_max_tokens_mode == "per_message" and cfg.recall_max_tokens > 1024:
+            max_tokens = 1024  # per_message：均分到单条消息的份额（单查询=1024 起）
+        body: dict[str, Any] = {
+            "budget": cfg.budget,
+            "max_tokens": max_tokens,
+            "types": cfg.recall_types or None,
+            "min_scores": cfg.recall_min_scores,
+        }
+        if cfg.recall_tags and cfg.recall_tags_match != "none":
+            body["tags"] = cfg.recall_tags
+            body["tags_match"] = cfg.recall_tags_match
+        return {k: v for k, v in body.items() if v not in (None, [], "")}
+
+    def _filter_results(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """客户端侧：tags_match=none（仅无标签记忆）+ exclude_tags 剔除。"""
+        cfg = self._config
+        if cfg.recall_tags_match == "none":
+            results = [r for r in results if not (r.get("tags") or [])]
+        if cfg.recall_exclude_tags:
+            excl = set(cfg.recall_exclude_tags)
+            results = [r for r in results if not (set(r.get("tags") or []) & excl)]
+        return results
+
+    def _render_block(self, results: list[dict[str, Any]]) -> str:
+        """注入块：抬头文案 + <hindsight-memory context=...>JSON数组</...>。"""
+        cfg = self._config
+        rows = []
+        for r in results:
+            rows.append({
+                "text": " ".join(str(r.get("text", "")).split()),
+                "score": (r.get("scores") or {}).get("final", r.get("score")),
+                "type": r.get("type"),
+                "tags": r.get("tags") or [],
+            })
+        payload = json.dumps(rows, ensure_ascii=False)
+        head = cfg.recall_prompt_preamble.strip()
+        parts = ["", ""]
+        if head:
+            parts.append(head)
+        parts.append(f'<hindsight-memory context="memories recalled for this query">\n{payload}\n</hindsight-memory>')
+        return "\n".join(parts)
+
+    async def _recall_for(self, query: str) -> tuple[str, int]:
+        """按 prefetch_method 取一段注入文本 → (block, count)。"""
+        cfg = self._config
+        method = cfg.prefetch_method
+        if method == "reflect":
+            text = await self._client.reflect(cfg.bank_id, query, budget=cfg.reflect_budget or cfg.budget)
+            if not text:
+                return "", 0
+            return self._render_block([{"text": text, "type": "reflect"}]), 1
+        include = _INCLUDE_BY_METHOD.get(method)
+        results = await self._client.recall(
+            cfg.bank_id, query, include=include, **self._recall_body()
+        )
+        if results is None:
+            return "", 0
+        results = self._filter_results(results)
+        return (self._render_block(results), len(results)) if results else ("", 0)
+
+    async def _inject_recall(self, request: "ModelRequest", *, runtime: Any) -> "ModelRequest":
+        cfg = self._config
+        if self._client.degraded or not cfg.auto_recall:
+            return request
+        # §4.5：cron 会话默认跳召回；子专家允许召回（只读态）
+        configurable = _get_configurable(getattr(request, "runtime", None))
+        kind = _classify_session(configurable)
+        if kind == "cron" and not cfg.recall_cron:
+            return request
+        messages = list(getattr(request, "messages", None) or [])
+        idx = self._last_human_index(messages)
+        if idx < 0:
+            return request
+        query = self._build_query(_message_text(messages[idx]))
+        if not query:
+            return request
+        key = hashlib.sha256(query.encode("utf-8")).hexdigest()
+        with self._state_lock:
+            suffix = self._memo.get(key)
+        if suffix is None:
+            # prefetch_waits_for_retain：首轮召回前等本地 retain 队列排空，
+            # 让刚说完的话可被检索（drain 超时后照常召回）。
+            if cfg.prefetch_waits_for_retain and getattr(self._client, "pending_retains", 0) > 0:
+                await self._drain_queue(timeout=cfg.prefetch_retain_drain_timeout)
+            # 首轮强制同步召回（Hermes 2.0.0 feat）：本协程内 await
+            suffix, count = await self._recall_for(query)
+            with self._state_lock:
+                self._memo[key] = suffix
+                self._memo.move_to_end(key)
+                while len(self._memo) > _MEMO_CAP:
+                    self._memo.popitem(last=False)
+            # §4.6 指示器：注入时 INFO 一行 👁 计数
+            if suffix and cfg.recall_indicator:
+                logger.info("👁 recalled %d memories (bank=%s)", count, cfg.bank_id)
+        if not suffix:
+            return request
+        return self._append_block(request, messages, suffix)
+
+    def _replay_from_memo(self, request: "ModelRequest") -> "ModelRequest":
+        """同步 wrap：只重放 memo 已有块（tool 续跑步骤零网络）。"""
+        messages = list(getattr(request, "messages", None) or [])
+        idx = self._last_human_index(messages)
+        if idx < 0:
+            return request
+        key = hashlib.sha256(self._build_query(_message_text(messages[idx])).encode("utf-8")).hexdigest()
+        with self._state_lock:
+            suffix = self._memo.get(key, "")
+        return self._append_block(request, messages, suffix) if suffix else request
+
+    def _append_block(self, request: "ModelRequest", messages: list[Any], suffix: str) -> "ModelRequest":
+        """注入姿势 = SystemMessage 追加（保持 LangChain message 类型合法）。"""
+        messages.append(SystemMessage(content=suffix.lstrip("\n")))
+        return request.override(messages=messages)
+
+    # ------------------------------------------------------------------
+    # §4.3 自动落库线
+    # ------------------------------------------------------------------
+
+    def _capture(self, state: Any, runtime: Any) -> None:
+        cfg = self._config
+        messages = _extract_messages(state)
+        cursor = self._cursors.pop(threading.get_ident(), 0)
+        new_messages = list(messages[cursor:]) if cursor <= len(messages) else []
+        if not new_messages:
+            return
+        # 回合收尾 = 新增消息里最后一条无 tool_calls 的 AIMessage
+        final_ai = None
+        for msg in reversed(new_messages):
+            if isinstance(msg, AIMessage) and not getattr(msg, "tool_calls", None):
+                final_ai = msg
+                break
+        if final_ai is None:
+            return
+        assistant_text = _message_text(final_ai).strip()
+        trigger_text = ""
+        for i in range(min(cursor, len(messages)) - 1, -1, -1):
+            if isinstance(messages[i], HumanMessage):
+                trigger_text = _message_text(messages[i]).strip()
+                break
+        if not assistant_text or not trigger_text:
+            return
+
+        configurable = _get_configurable(runtime)
+        agent_id = str(configurable.get("agent_id") or "default")
+        thread_id = str(configurable.get("thread_id") or "unknown")
+        key = f"{agent_id}|{thread_id}"
+
+        # §4.5：cron 默认跳落库；子专家 retain_kanban=false 时只读（禁写）
+        kind = _classify_session(configurable)
+        if kind == "cron" and not cfg.retain_cron:
+            return
+        if kind == "subagent" and not cfg.retain_kanban:
+            return
+        if not cfg.auto_retain:
+            return
+
+        user_line = f"{cfg.retain_user_prefix}: {trigger_text}"
+        assistant_line = f"{cfg.retain_assistant_prefix}: {assistant_text}"
+        pair = f"{user_line}\n{assistant_line}"
+        with self._state_lock:
+            self._turn_counts[key] = self._turn_counts.get(key, 0) + 1
+            count = self._turn_counts[key]
+            self._buffers.setdefault(key, []).append(pair)
+            due = count % max(1, int(cfg.retain_every_n)) == 0
+            batch = self._buffers.pop(key, []) if due else None
+        if batch:
+            item = {
+                "content": "\n\n".join(batch),
+                "context": cfg.retain_context.format(agent_id=agent_id, thread_id=thread_id, n=len(batch)),
+                "tags": list(cfg.retain_tags),
+                "document_id": f"octop-{agent_id}-{thread_id}",
+                "timestamp": _now_iso(),
+            }
+            if cfg.retain_strategy:
+                item["strategy"] = cfg.retain_strategy
+            if cfg.retain_source:
+                item["metadata"] = {"source": cfg.retain_source}
+            if cfg.observation_scopes in ("per_tag", "combined", "all_combinations", "shared"):
+                item["observation_scopes"] = cfg.observation_scopes
+            if cfg.retain_async:
+                # fire-and-forget 入队；§4.6 指示器
+                self._enqueue(item, indicator=f"queued {count} turns for memory" if cfg.retain_indicator else "")
+                # recall_sync=false 时的后台预取：用刚落库的这轮文本做下轮候选
+                # （真实下轮 query 未知，预取仅热缓存：memo key 用当前 query 哈希，
+                #  下轮文本不同即自然失效，不产生错误注入）
+                self._spawn_prefetch(trigger_text)
+            else:
+                # retain_async=false：同步落库（投递到 writer loop 并等待）
+                fut = self._submit_sync(item)
+                if fut is not None:
+                    try:
+                        fut.result(timeout=cfg.prefetch_retain_drain_timeout + 5)
+                    except Exception:
+                        logger.warning("hindsight-auto: sync retain failed", exc_info=True)
+                if cfg.retain_indicator:
+                    logger.info("👁 queued %d turns for memory (sync)", count)
+
+    def _spawn_prefetch(self, trigger_text: str) -> None:
+        """recall_sync=false：后台预热下一轮召回缓存（prefetch cache）。"""
+        cfg = self._config
+        if cfg.recall_sync:
+            return
+        query = self._build_query(trigger_text)
+        if not query:
+            return
+        key = hashlib.sha256(query.encode("utf-8")).hexdigest()
+        with self._state_lock:
+            if key in self._prefetched:
+                return
+            self._prefetched.add(key)
+            if len(self._prefetched) > _MEMO_CAP:
+                self._prefetched.pop()
+
+        async def _run() -> None:
+            try:
+                # prefetch_waits_for_retain：等本地队列排空（刚 retain 的内容可见）
+                if cfg.prefetch_waits_for_retain:
+                    await self._drain_queue(timeout=cfg.prefetch_retain_drain_timeout)
+                suffix, _ = await self._recall_for(query)
+                with self._state_lock:
+                    self._memo[key] = suffix
+                    self._memo.move_to_end(key)
+            except Exception:  # pragma: no cover
+                pass
+
+        try:
+            if not self._loop.is_closed():
+                asyncio.run_coroutine_threadsafe(_run(), self._loop)
+        except Exception:  # pragma: no cover
+            pass
+
+    # ------------------------------------------------------------------
+    # 队列 + writer 线程（§4.3：asyncio 队列 / fire-and-forget / atexit flush）
+    # ------------------------------------------------------------------
+
+    def _enqueue(self, item: dict[str, Any], *, indicator: str = "") -> None:
+        """从任意线程安全投递 retain 项；失败 WARN 丢弃（fire-and-forget）。"""
+        try:
+            if self._loop.is_closed() or self._queue is None:
+                logger.warning("hindsight-auto: writer closed, dropping retain item")
+                return
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
+            self._client.pending_retains = getattr(self._client, "pending_retains", 0) + 1
+            if indicator:
+                logger.info("👁 %s", indicator)
+        except Exception:
+            logger.warning("hindsight-auto: enqueue failed", exc_info=True)
+
+    def _submit_sync(self, item: dict[str, Any]) -> Any:
+        """retain_async=false：投递协程到 writer loop 并返回 concurrent Future。"""
+        try:
+            if self._loop.is_closed():
+                return None
+            return asyncio.run_coroutine_threadsafe(self._flush_items([item]), self._loop)
+        except Exception:
+            logger.warning("hindsight-auto: sync submit failed", exc_info=True)
+            return None
+
+    async def _drain_queue(self, *, timeout: float) -> None:
+        """等待本地队列排空（prefetch_waits_for_retain 的等价实现）。"""
+        deadline = asyncio.get_running_loop().time() + timeout
+        while getattr(self._client, "pending_retains", 0) > 0:
+            if asyncio.get_running_loop().time() > deadline:
+                logger.warning("hindsight-auto: retain drain timed out after %.1fs, recalling anyway", timeout)
+                return
+            await asyncio.sleep(0.1)
+
+    def _writer_main(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._queue = asyncio.Queue()
+        try:
+            self._loop.run_until_complete(self._writer_shutdown())
+        except Exception:  # pragma: no cover
+            logger.warning("hindsight-auto writer crashed", exc_info=True)
+        finally:
+            try:
+                aclose = getattr(self._client, "aclose", None)
+                if aclose is not None:
+                    self._loop.run_until_complete(aclose())
+            except Exception:
+                pass
+            self._loop.close()
+
+    async def _drain_forever(self) -> None:
+        while True:
+            item = await self._queue.get()  # type: ignore[union-attr]
+            if item is _STOP:
+                return
+            batch = [item]
+            while len(batch) < _MAX_BATCH_ITEMS:
+                try:
+                    nxt = self._queue.get_nowait()  # type: ignore[union-attr]
+                except asyncio.QueueEmpty:
+                    break
+                if nxt is _STOP:
+                    await self._flush_items(batch)
+                    return
+                batch.append(nxt)
+            await self._flush_items(batch)
+
+    async def _writer_shutdown(self) -> None:
+        """退出前取消残留的预取任务（fire-and-forget 清理，防 pending 告警）。"""
+        try:
+            await self._drain_forever()
+        finally:
+            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for t in tasks:
+                t.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _flush_items(self, batch: list[dict[str, Any]]) -> None:
+        """按 bank 分组批量 retain；整批失败 1s 后重试 1 次；仍败 WARN 丢弃。
+
+        每完成一组扣减 pending_retains（prefetch_waits_for_retain 的计账）。
+        """
+        by_bank: dict[str, list[dict[str, Any]]] = {}
+        for item in batch:
+            bank = item.pop("bank", None) or self._config.bank_id
+            by_bank.setdefault(bank, []).append(item)
+        for bank, items in by_bank.items():
+            ok = await self._flush_group(bank, items)
+            if not ok:
+                await asyncio.sleep(1.0)  # retain_async 语义：失败 1s 重试 1 次
+                ok = await self._flush_group(bank, items)
+            if not ok:
+                logger.warning("hindsight-auto: retain batch dropped (%d items, bank=%s)", len(items), bank)
+            self._client.pending_retains = max(0, getattr(self._client, "pending_retains", 0) - len(items))
+
+    async def _flush_group(self, bank: str, items: list[dict[str, Any]]) -> bool:
+        return await self._client.retain_batch(bank, items, async_=self._config.retain_async)
+
+    def _atexit_flush(self) -> None:
+        """进程退出尽力清空队列：5s 超时放弃并 WARN（SPEC §4.3）。"""
+        if not self._thread.is_alive() or self._loop.is_closed():
+            return
+        try:
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, _STOP)
+        except Exception:
+            return
+        self._thread.join(timeout=5.0)
+        if self._thread.is_alive():
+            logger.warning("hindsight-auto: atexit flush timed out after 5s, memories may be lost")
+
+
+def setup(ctx: "PluginContext") -> None:
+    """注册自动记忆中间件（kind: hook 入口，priority=60 见 SPEC §1）。"""
+    ctx.middleware(HindsightMiddleware(), priority=60)

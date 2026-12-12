@@ -1,0 +1,603 @@
+"""hindsight-auto 测试（SPEC §6 必测 4 条 + §4.2/4.3/4.4/4.5/4.6 旋钮）。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import main as plugin_main  # noqa: E402
+from hindsight_client import HindsightClient, HindsightConfig  # noqa: E402
+from main import HindsightMiddleware, _classify_session  # noqa: E402
+
+_ENV_KEYS = (
+    "HINDSIGHT_API_URL", "HINDSIGHT_BANK_ID", "HINDSIGHT_BUDGET", "HINDSIGHT_RETAIN_EVERY_N",
+    "HINDSIGHT_RETAIN_TAGS", "HINDSIGHT_API_KEY", "HINDSIGHT_AUTO_RECALL", "HINDSIGHT_AUTO_RETAIN",
+    "HINDSIGHT_RECALL_QUERY_STRIP_PATTERNS", "HINDSIGHT_RECALL_MIN_SCORES", "HINDSIGHT_RECALL_TAGS",
+    "HINDSIGHT_RECALL_TAGS_MATCH", "HINDSIGHT_RECALL_EXCLUDE_TAGS", "HINDSIGHT_RECALL_PROMPT_PREAMBLE",
+    "HINDSIGHT_RECALL_MAX_INPUT_CHARS", "HINDSIGHT_SESSION_CONTEXT", "HINDSIGHT_RECALL_SYNC",
+    "HINDSIGHT_PREFETCH_METHOD", "HINDSIGHT_PREFETCH_WAITS_FOR_RETAIN", "HINDSIGHT_MEMORY_MODE",
+    "HINDSIGHT_RETAIN_USER_PREFIX", "HINDSIGHT_RETAIN_ASSISTANT_PREFIX", "HINDSIGHT_RETAIN_CONTEXT",
+    "HINDSIGHT_RETAIN_STRATEGY", "HINDSIGHT_RETAIN_SOURCE", "HINDSIGHT_RETAIN_OBSERVATION_SCOPES",
+    "HINDSIGHT_MIRROR_BUILTIN_MEMORY", "HINDSIGHT_MIRROR_TO_OWN_BANK", "HINDSIGHT_BANK_ID_TEMPLATE",
+    "HINDSIGHT_RECALL_CRON", "HINDSIGHT_RETAIN_CRON", "HINDSIGHT_RETAIN_KANBAN",
+    "HINDSIGHT_RECALL_INDICATOR", "HINDSIGHT_RETAIN_INDICATOR", "HINDSIGHT_RETAIN_ASYNC",
+    "HINDSIGHT_RECALL_MAX_TOKENS_MODE",
+)
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch):
+    for var in _ENV_KEYS:
+        monkeypatch.delenv(var, raising=False)
+
+
+class FakeRequest:
+    """ModelRequest 替身：messages + runtime + override()。"""
+
+    def __init__(self, messages, runtime=None):
+        self.messages = list(messages)
+        self.runtime = runtime
+
+    def override(self, **ov):
+        return FakeRequest(ov.get("messages", self.messages), self.runtime)
+
+
+class FakeClient:
+    """假客户端：记录 recall / retain_batch 调用。"""
+
+    def __init__(self, recall_results=None):
+        self.config = HindsightConfig()
+        self.degraded = False
+        self.pending_retains = 0
+        self.recall_calls: list[dict] = []
+        self.retain_batches: list[list[dict]] = []
+        self.retain_banks: list[str] = []
+        self._results = recall_results if recall_results is not None else []
+
+    async def recall(self, bank_id, query, **kw):
+        self.recall_calls.append({"bank": bank_id, "query": query, **kw})
+        return [dict(r) for r in self._results]
+
+    async def reflect(self, bank_id, query, **kw):
+        self.recall_calls.append({"bank": bank_id, "query": query, "reflect": True, **kw})
+        return "reflect-synth"
+
+    async def retain_batch(self, bank_id, items, *, async_=True):
+        self.retain_batches.append([dict(i) for i in items])
+        self.retain_banks.append(bank_id)
+        return True
+
+    def bank_for_agent(self, agent_id):  # 真客户端为同步方法
+        return f"octop-{agent_id}"
+
+    async def aclose(self):
+        pass
+
+
+def mw(**kw) -> HindsightMiddleware:
+    return HindsightMiddleware(**kw)
+
+
+def wait_batches(client, n=1, timeout=3.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if len(client.retain_batches) >= n:
+            return True
+        time.sleep(0.05)
+    return len(client.retain_batches) >= n
+
+
+async def run_awrap(m, req):
+    async def handler(r):
+        return r
+    return await m.awrap_model_call(req, handler)
+
+
+# ------------------------------------------------------------------ §4.2 注入
+
+class TestRecallInjection:
+    """必测断言 2：注入块格式（<hindsight-memory …>JSON数组</…>，SystemMessage 追加）。"""
+
+    async def test_block_format_and_system_append(self):
+        client = FakeClient(recall_results=[
+            {"text": "用户喜欢咖啡", "scores": {"final": 0.87}, "tags": ["pref"], "type": "observation"},
+            {"text": "住在上海", "scores": {"final": 0.5}, "tags": [], "type": "world"},
+        ])
+        m = mw(client=client)
+        try:
+            req = FakeRequest([HumanMessage(content="早期"), AIMessage(content="答"), HumanMessage(content="我喜欢喝什么?")])
+            out = await run_awrap(m, req)
+            assert isinstance(out.messages[-1], SystemMessage)  # 追加 system 消息
+            assert out.messages[-2].content == "我喜欢喝什么?"   # user 原文不动
+            block = out.messages[-1].content
+            assert '<hindsight-memory context="memories recalled for this query">' in block
+            assert block.rstrip().endswith("</hindsight-memory>")
+            payload = json.loads(block.split(">\n", 1)[1].rsplit("\n</hindsight-memory>", 1)[0])
+            assert payload[0]["text"] == "用户喜欢咖啡" and payload[0]["score"] == 0.87
+            assert client.recall_calls[0]["query"] == "我喜欢喝什么?"
+        finally:
+            m._atexit_flush()
+
+    async def test_strip_patterns_applied(self, monkeypatch):
+        """recall_query_strip_patterns：命中行从查询剥离（模型所见不变）。"""
+        client = FakeClient(recall_results=[])
+        monkeypatch.setenv("HINDSIGHT_RECALL_QUERY_STRIP_PATTERNS", r"^Boilerplate:.*")
+        m = mw(client=client, config=HindsightConfig.from_env())
+        try:
+            req = FakeRequest([HumanMessage(content="Boilerplate: provenance header\n真正的问题")])
+            await run_awrap(m, req)
+            assert client.recall_calls[0]["query"] == "真正的问题"
+        finally:
+            m._atexit_flush()
+
+    async def test_image_placeholder_cleaned(self):
+        client = FakeClient(recall_results=[])
+        m = mw(client=client)
+        try:
+            req = FakeRequest([HumanMessage(content="看看图 <image> 里是什么")])
+            await run_awrap(m, req)
+            assert "<image>" not in client.recall_calls[0]["query"]
+        finally:
+            m._atexit_flush()
+
+    async def test_min_scores_and_tags_to_body(self):
+        client = FakeClient(recall_results=[])
+        cfg = HindsightConfig.from_env({})
+        cfg.recall_min_scores = {"semantic": 0.4}
+        cfg.recall_tags = ["user"]
+        cfg.recall_tags_match = "all"
+        m = mw(client=client, config=cfg)
+        try:
+            req = FakeRequest([HumanMessage(content="q")])
+            await run_awrap(m, req)
+            call = client.recall_calls[0]
+            assert call["min_scores"] == {"semantic": 0.4}
+            assert call["tags"] == ["user"] and call["tags_match"] == "all"
+        finally:
+            m._atexit_flush()
+
+    async def test_tags_match_none_client_filter(self):
+        """tags_match=none：后端无此枚举 → 客户端只留无标签记忆。"""
+        client = FakeClient(recall_results=[
+            {"text": "无标签", "tags": []}, {"text": "有标签", "tags": ["user"]},
+        ])
+        cfg = HindsightConfig()
+        cfg.recall_tags = ["user"]
+        cfg.recall_tags_match = "none"
+        m = mw(client=client, config=cfg)
+        try:
+            req = FakeRequest([HumanMessage(content="q")])
+            out = await run_awrap(m, req)
+            block = out.messages[-1].content
+            assert "无标签" in block and "有标签" not in block
+            # 不下发后端（none 非法枚举）
+            assert "tags" not in client.recall_calls[0]
+        finally:
+            m._atexit_flush()
+
+    async def test_exclude_tags_filter(self):
+        client = FakeClient(recall_results=[
+            {"text": "公开", "tags": ["pub"]}, {"text": "机密", "tags": ["internal"]},
+        ])
+        cfg = HindsightConfig()
+        cfg.recall_exclude_tags = ["internal"]
+        m = mw(client=client, config=cfg)
+        try:
+            out = await run_awrap(m, FakeRequest([HumanMessage(content="q")]))
+            assert "机密" not in out.messages[-1].content
+        finally:
+            m._atexit_flush()
+
+    async def test_preamble_custom(self):
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        cfg = HindsightConfig()
+        cfg.recall_prompt_preamble = "MEMORY:"
+        m = mw(client=client, config=cfg)
+        try:
+            out = await run_awrap(m, FakeRequest([HumanMessage(content="q")]))
+            assert out.messages[-1].content.startswith("MEMORY:")
+        finally:
+            m._atexit_flush()
+
+    async def test_session_context_appended(self):
+        client = FakeClient(recall_results=[])
+        cfg = HindsightConfig()
+        cfg.session_context = "项目: Octop 插件迁移"
+        m = mw(client=client, config=cfg)
+        try:
+            await run_awrap(m, FakeRequest([HumanMessage(content="进展如何")]))
+            assert client.recall_calls[0]["query"] == "进展如何\n项目: Octop 插件迁移"
+        finally:
+            m._atexit_flush()
+
+    async def test_memo_dedup_no_second_recall(self):
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        m = mw(client=client)
+        try:
+            req = FakeRequest([HumanMessage(content="重复")])
+            await run_awrap(m, req)
+            out2 = await run_awrap(m, req)  # tool 续跑
+            assert len(client.recall_calls) == 1
+            assert "<hindsight-memory" in out2.messages[-1].content
+        finally:
+            m._atexit_flush()
+
+    async def test_auto_recall_off_skips_everything(self):
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        cfg = HindsightConfig()
+        cfg.auto_recall = False
+        m = mw(client=client, config=cfg)
+        try:
+            req = FakeRequest([HumanMessage(content="q")])
+            out = await run_awrap(m, req)
+            assert client.recall_calls == [] and len(out.messages) == 1
+        finally:
+            m._atexit_flush()
+
+    async def test_prefetch_method_reflect_uses_reflect(self):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.prefetch_method = "reflect"
+        m = mw(client=client, config=cfg)
+        try:
+            out = await run_awrap(m, FakeRequest([HumanMessage(content="q")]))
+            assert client.recall_calls[0].get("reflect") is True
+            assert "reflect-synth" in out.messages[-1].content
+        finally:
+            m._atexit_flush()
+
+
+# ------------------------------------------------------------------ §4.3 落库
+
+class TestBatchedCapture:
+    """必测断言 3：aafter_model 攒批计数 + 前缀/模板/document_id。"""
+
+    async def test_every_second_turn_flush(self):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.retain_every_n = 2
+        cfg.retain_user_prefix = "U"
+        cfg.retain_assistant_prefix = "A"
+        m = mw(client=client, config=cfg)
+        try:
+            s1 = [HumanMessage(content="问1"), AIMessage(content="答1")]
+            await m.abefore_model({"messages": s1[:1]}, None)  # 游标=1（模型调用前状态）
+            await m.aafter_model({"messages": s1}, None)
+            time.sleep(0.2)
+            assert client.retain_batches == []  # N=2 未到
+            s2 = [*s1, HumanMessage(content="问2"), AIMessage(content="答2")]
+            await m.abefore_model({"messages": s2[:3]}, None)  # 游标=3
+            await m.aafter_model({"messages": s2}, None)
+            assert wait_batches(client, 1)
+            item = client.retain_batches[0][0]
+            assert item["document_id"] == "octop-default-unknown"
+            assert item["content"] == "U: 问1\nA: 答1\n\nU: 问2\nA: 答2"
+            assert item["tags"] == ["octop"]
+        finally:
+            m._atexit_flush()
+
+    async def test_context_template_and_retain_knobs(self):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.retain_context = "conv {agent_id}/{thread_id}"
+        cfg.retain_strategy = "conversation"
+        cfg.retain_source = "octop-auto"
+        cfg.observation_scopes = "all_combinations"
+        m = mw(client=client, config=cfg)
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, None)
+            await m.aafter_model({"messages": s}, None)
+            assert wait_batches(client, 1)
+            item = client.retain_batches[0][0]
+            assert item["context"] == "conv default/unknown"
+            assert item["strategy"] == "conversation"
+            assert item["metadata"] == {"source": "octop-auto"}
+            assert item["observation_scopes"] == "all_combinations"
+        finally:
+            m._atexit_flush()
+
+    async def test_tool_step_not_counted(self):
+        client = FakeClient()
+        m = mw(client=client)
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="", tool_calls=[{"name": "t", "args": {}, "id": "1"}])]
+            await m.abefore_model({"messages": s[:1]}, None)
+            await m.aafter_model({"messages": s}, None)
+            time.sleep(0.2)
+            assert client.retain_batches == [] and m._turn_counts == {}
+        finally:
+            m._atexit_flush()
+
+    async def test_auto_retain_off(self):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.auto_retain = False
+        m = mw(client=client, config=cfg)
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, None)
+            await m.aafter_model({"messages": s}, None)
+            time.sleep(0.2)
+            assert client.retain_batches == []
+        finally:
+            m._atexit_flush()
+
+
+# ------------------------------------------------------------------ §4.5 纪律
+
+class TestSessionDiscipline:
+    """cron 识别与双跳；子专家只读。"""
+
+    def test_classify(self):
+        assert _classify_session({"thread_id": "cron-nightly-01"}) == "cron"
+        assert _classify_session({"cron_job_id": "j-7"}) == "cron"
+        assert _classify_session({"agent_id": "worker-coder"}) == "subagent"
+        assert _classify_session({"parent_thread_id": "p1"}) == "subagent"
+        assert _classify_session({"thread_id": "web-abc"}) == "primary"
+        assert _classify_session({}) == "primary"
+
+    async def test_cron_skips_recall_and_retain(self):
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        m = mw(client=client)
+        rt = SimpleNamespace(config={"configurable": {"thread_id": "cron-daily"}})
+        try:
+            req = FakeRequest([HumanMessage(content="cron 任务执行")], runtime=rt)
+            out = await run_awrap(m, req)
+            assert client.recall_calls == []  # recall_cron 默认 false → 跳
+            assert len(out.messages) == 1     # 无注入
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            time.sleep(0.2)
+            assert client.retain_batches == []  # retain_cron 默认 false → 跳
+        finally:
+            m._atexit_flush()
+
+    async def test_cron_opt_in_recalls(self):
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        cfg = HindsightConfig()
+        cfg.recall_cron = True
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"thread_id": "cron-daily"}})
+        try:
+            await run_awrap(m, FakeRequest([HumanMessage(content="q")], runtime=rt))
+            assert len(client.recall_calls) == 1
+        finally:
+            m._atexit_flush()
+
+    async def test_subagent_readonly(self):
+        """retain_kanban=false（默认）：子专家 recall 放行、retain 禁写。"""
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        m = mw(client=client)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "worker-coder", "thread_id": "t1"}})
+        try:
+            await run_awrap(m, FakeRequest([HumanMessage(content="q")], runtime=rt))
+            assert len(client.recall_calls) == 1
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            time.sleep(0.2)
+            assert client.retain_batches == []
+        finally:
+            m._atexit_flush()
+
+    async def test_subagent_write_when_kanban_on(self):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.retain_kanban = True
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "worker-coder", "thread_id": "t1"}})
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 1)
+            assert client.retain_batches[0][0]["document_id"] == "octop-worker-coder-t1"
+        finally:
+            m._atexit_flush()
+
+
+# ------------------------------------------------------------------ §4.4 镜像
+
+class TestBuiltinMirror:
+    async def test_memory_save_mirrored_to_own_bank(self):
+        client = FakeClient()
+        m = mw(client=client)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "服务器在 CT105", "topic": "infra", "kind": "world"}, "id": "c1"},
+            runtime=SimpleNamespace(config={"configurable": {"agent_id": "octop-main"}}),
+        )
+        calls = []
+
+        async def handler(r):
+            calls.append(r)
+            return SimpleNamespace(content="saved")
+
+        try:
+            out = await m.awrap_tool_call(req, handler)
+            assert out.content == "saved"  # 原结果透传
+            assert wait_batches(client, 1)
+            item = client.retain_batches[0][0]
+            assert item["context"] == "built-in memory mirror"
+            assert "mirror:octop" in item["tags"]
+            assert client.retain_banks[0] == "octop-octop-main"  # own_bank 默认 true → 模板展开
+            assert "服务器在 CT105" in item["content"]
+        finally:
+            m._atexit_flush()
+
+    async def test_mirror_off(self):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.mirror_builtin_memory = False
+        m = mw(client=client, config=cfg)
+        req = SimpleNamespace(tool_call={"name": "memory_save", "args": {"content": "x"}, "id": "c"}, runtime=None)
+
+        async def handler(r):
+            return SimpleNamespace(content="ok")
+
+        try:
+            await m.awrap_tool_call(req, handler)
+            time.sleep(0.2)
+            assert client.retain_batches == []
+        finally:
+            m._atexit_flush()
+
+    async def test_other_tools_untouched(self):
+        client = FakeClient()
+        m = mw(client=client)
+        req = SimpleNamespace(tool_call={"name": "web_search", "args": {}, "id": "c"}, runtime=None)
+
+        async def handler(r):
+            return SimpleNamespace(content="results")
+
+        try:
+            out = await m.awrap_tool_call(req, handler)
+            assert out.content == "results"
+            time.sleep(0.2)
+            assert client.retain_batches == []
+        finally:
+            m._atexit_flush()
+
+
+# ------------------------------------------------------------------ §4.6 指示器
+
+class TestIndicators:
+    async def test_recall_indicator_logs_glyph(self, caplog):
+        client = FakeClient(recall_results=[{"text": "a", "tags": []}, {"text": "b", "tags": []}])
+        cfg = HindsightConfig()
+        cfg.recall_indicator = True
+        m = mw(client=client, config=cfg)
+        try:
+            with caplog.at_level("INFO", logger="octop.hindsight.auto"):
+                await run_awrap(m, FakeRequest([HumanMessage(content="q")]))
+            assert any("👁 recalled 2 memories" in r.getMessage() for r in caplog.records)
+        finally:
+            m._atexit_flush()
+
+    async def test_retain_indicator(self, caplog):
+        client = FakeClient()
+        cfg = HindsightConfig()
+        cfg.retain_indicator = True
+        m = mw(client=client, config=cfg)
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            with caplog.at_level("INFO", logger="octop.hindsight.auto"):
+                await m.abefore_model({"messages": s[:1]}, None)
+                await m.aafter_model({"messages": s}, None)
+            assert any("👁 queued 1 turns for memory" in r.getMessage() for r in caplog.records)
+        finally:
+            m._atexit_flush()
+
+    async def test_indicators_off_by_default(self, caplog):
+        client = FakeClient(recall_results=[{"text": "a", "tags": []}])
+        m = mw(client=client)
+        try:
+            with caplog.at_level("INFO", logger="octop.hindsight.auto"):
+                await run_awrap(m, FakeRequest([HumanMessage(content="q")]))
+            assert not any("👁" in r.getMessage() for r in caplog.records)
+        finally:
+            m._atexit_flush()
+
+
+# ------------------------------------------------------------------ 降级
+
+class TestAuthDegrade:
+    """必测断言 4（hook 侧）：401 静默降级。"""
+
+    async def test_401_passthrough_no_exception(self, caplog):
+        def h(request):
+            return httpx.Response(401, json={"detail": "unauthorized"})
+
+        client = HindsightClient(HindsightConfig.from_env(), transport=httpx.MockTransport(h))
+        m = mw(client=client)
+        try:
+            req = FakeRequest([HumanMessage(content="你好")])
+            with caplog.at_level("WARNING"):
+                out = await run_awrap(m, req)
+            assert len(out.messages) == 1 and out.messages[0].content == "你好"
+            assert client.degraded is True
+            assert "no-memory mode" in caplog.text
+            out2 = await run_awrap(m, req)  # 短路零请求
+            assert len(out2.messages) == 1
+        finally:
+            m._atexit_flush()
+
+    async def test_capture_survives_dead_writer(self):
+        client = FakeClient()
+        m = mw(client=client)
+        m._atexit_flush()          # 停 writer：先正常收尾
+        assert m._loop.is_closed()
+        s = [HumanMessage(content="q"), AIMessage(content="a")]
+        await m.abefore_model({"messages": s[:1]}, None)
+        await m.aafter_model({"messages": s}, None)  # 死 writer 下不抛
+        m._atexit_flush()
+
+
+# ------------------------------------------------------------------ 入口
+
+class TestSetup:
+    def test_setup_registers_priority_60(self):
+        reg = []
+
+        class Ctx:
+            def middleware(self, instance, *, priority=100):
+                reg.append((instance, priority))
+
+        plugin_main.setup(Ctx())
+        inst, prio = reg[0]
+        assert isinstance(inst, HindsightMiddleware)
+        assert prio == 60
+        inst._atexit_flush()
+
+    def test_retain_sync_false_path(self):
+        # 配置解析：env 全键面构造不抛
+        import os
+        os.environ["HINDSIGHT_RECALL_SYNC"] = "true"
+        try:
+            cfg = HindsightConfig.from_env()
+            assert cfg.recall_sync is True
+        finally:
+            del os.environ["HINDSIGHT_RECALL_SYNC"]
+
+
+class TestIsolation:
+    def test_no_forbidden_bank_names(self):
+        # 断言词本身用拼接构造，避免检查器自命中
+        root = Path(__file__).resolve().parents[1]
+        forbidden = ["hermes" + chr(45), "open" + "claw"]
+        for py in root.rglob("*.py"):
+            text = py.read_text(encoding="utf-8").lower()
+            for tok in forbidden:
+                assert tok not in text, (py, tok)
+
+
+class TestDistribution:
+    """§8.6 发行口径：零内网字面量 + 云默认。"""
+
+    LAN = ["10" + ".10.4", "192" + ".168"]  # 拼接构造防自命中
+    SCAN = {".py", ".md", ".yaml", ".yml", ".ini", ".txt", ".example", ".json"}
+
+    def _pkg_files(self):
+        root = Path(__file__).resolve().parents[1]
+        for f in sorted(root.rglob("*")):
+            if f.is_file() and (f.suffix in self.SCAN or f.name == "LICENSE"):
+                yield f, f.read_text(encoding="utf-8").lower()
+
+    def test_no_lan_literals(self):
+        for f, text in self._pkg_files():
+            for tok in self.LAN:
+                assert tok not in text, (f, tok)
+
+    def test_cloud_default(self):
+        cfg = HindsightConfig.from_env()
+        assert cfg.api_url == "https://api" + ".hindsight.ai"
