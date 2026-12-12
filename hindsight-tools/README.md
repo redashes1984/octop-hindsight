@@ -44,7 +44,7 @@ export HINDSIGHT_BANK_ID="octop"
 | `memory_page_create` | title, content, tags? | 建活页（`HINDSIGHT_PAGE_CREATE_TOOL=on` 才注册，默认关） |
 | `memory_bank_stats` | — | bank 规模/活动统计 |
 
-每个工具带表单字段 `api_url / bank_id / budget / tags`（Dashboard 按 Agent 配置，**留空继承环境变量**）。优先级：表单 > env > 默认。
+每个工具带表单字段 `api_url / bank_id / budget / tags / agent_code / agent_name`（Dashboard 按 Agent 配置，**留空继承环境变量**）。优先级：表单 > env > 默认。
 
 ## 配置矩阵（env，前缀 `HINDSIGHT_`，两包共读）
 
@@ -54,7 +54,7 @@ export HINDSIGHT_BANK_ID="octop"
 |---|---|---|---|
 | API_URL | `https://api.hindsight.ai` | 后端地址；发行默认云，自托管必显式设置 | `http://<your-host>:8888` |
 | BANK_ID | `octop` | 全局记忆库 | `octop-prod` |
-| BANK_ID_TEMPLATE | `octop-{agent_id}` | 多专家按 agent 分库模板（镜像线消费） | `octop-{agent_id}` |
+| BANK_ID_TEMPLATE | `octop-{agent_code}` | 分库模板 v0.1.2：`{agent_code}` 运行码（推荐，如 octop-56XNNC）、`{agent_name}` 清洗显示名（中文可，如 octop-Ops-运维工程师）、`{agent_id}` 行号（兼容保留，**不建议命名**——12-08 WS 行号 403 前科）。回退链 code→name→全局（WARN）；展开值经 sanitize（空白/·// 折叠 -，保留 Unicode 词字符+`-._`，≤48） | `octop-{agent_code}` |
 | API_KEY | （空） | Bearer；云必填，自托管选填 | `hs_…` |
 
 ### 自动召回线（hindsight-auto 消费）
@@ -102,6 +102,8 @@ export HINDSIGHT_BANK_ID="octop"
 |---|---|---|---|
 | REFLECT_TAGS | （空） | reflect 标签过滤，透传 /reflect body（空=全库推理） | `user,proj` |
 | REFLECT_TAGS_MATCH | `any` | reflect 标签匹配模式 | `all` |
+| AGENT_CODE | （空） | 运行码环境级注入（b12 无 configurable 注入点；表单 agent_code 优先）——{agent_code} 模板变量源 | `56XNNC` |
+| AGENT_NAME | （空） | 显示名环境级注入（表单 agent_name 优先）——{agent_name} 变量源 + bank 卡片 display_name 同步值 | `Ops · 运维工程师` |
 | ADDITIONAL_BANKS | （空） | 多库扇出：额外读写库列表（逗号分隔保序去重）。tools 写面=尽力而为部分成功（主库失败不短路附加库，与 Hermes「主库失败即止」不同）；auto 线逐库独立重试 | `team,project-x` |
 | RECALL_ADDITIONAL_BANKS | （空） | 只读召回库列表（排写面之后） | `shared-lib` |
 | TIMEOUT | `10.0` | retain/通用请求 read 超时秒数（连接 5s/recall 15s/reflect 90s 链固定） | `30` |
@@ -183,7 +185,7 @@ from memory; gated by `HINDSIGHT_PAGE_TOOLS` / `HINDSIGHT_PAGE_CREATE_TOOL`),
 `memory_bank_stats`.
 
 Every tool exposes per-agent dashboard form fields `api_url / bank_id / budget /
-tags`; blank fields inherit the environment (precedence: form > env > defaults).
+tags / agent_code / agent_name`; blank fields inherit the environment (precedence: form > env > defaults).
 The full bilingual key matrix — key, default, purpose, example — is in the
 Chinese section above; key names and defaults are identical.
 

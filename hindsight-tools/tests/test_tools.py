@@ -455,3 +455,106 @@ class TestLoaderIntegration:
         load_plugin_dir(Path(__file__).resolve().parents[1], install_deps=False)
         mod = sys.modules["harness_plugin_hindsight_tools"]
         assert mod._hc.__file__ == str(Path(__file__).resolve().parents[1] / "hindsight_client.py")
+
+
+# ---------------------------------------------------------- v0.1.4 分库模板主链消费
+
+class TestBankTemplateV014:
+    async def test_template_expands_primary_write(self, wired, monkeypatch):
+        """v0.1.2：运行码进 {agent_code} 模板，retain 落 octop-<code>。"""
+        _, captured, _ = wired
+        monkeypatch.setattr(plugin_main, "_current_agent_code", lambda: "S376V5")
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop-S376V5/memories"
+
+    async def test_form_bank_id_beats_template(self, wired, monkeypatch):
+        """explicit 表单 bank_id 压过模板展开（含运行码）。"""
+        _, captured, _ = wired
+        monkeypatch.setattr(plugin_main, "get_tool_config",
+                            lambda name: {"bank_id": "octop-form", "agent_code": "56XNNC"})
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop-form/memories"
+
+    async def test_name_falls_back_into_code_variable(self, wired, monkeypatch):
+        """v0.1.2 回退链：code 不可得 → {agent_code} 位用清洗后显示名。"""
+        _, captured, _ = wired
+        monkeypatch.setattr(plugin_main, "_current_agent_name", lambda: "Ops · 运维工程师")
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop-Ops-运维工程师/memories"
+
+    async def test_all_symbol_agent_falls_back_with_warn(self, wired, monkeypatch, caplog):
+        """清洗后为空（全符号名）→ 回退全局 bank + WARN（链③）。"""
+        _, captured, _ = wired
+        monkeypatch.setattr(plugin_main, "_current_agent_name", lambda: "!!! ???")
+        import logging
+        with caplog.at_level(logging.WARNING, logger="octop.hindsight"):
+            out = json.loads(await plugin_main.memory_retain("x", tags=["keep"]))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop/memories"
+        assert "illegal bank name" in caplog.text
+
+    async def test_recall_reads_expanded_bank(self, wired, responses_3, monkeypatch):
+        _, captured, _ = wired
+        monkeypatch.setattr(plugin_main, "_current_agent_code", lambda: "TF4G7D")
+        out = json.loads(await plugin_main.memory_recall("q"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop-TF4G7D/memories/recall"
+        assert out["banks"] == ["octop-TF4G7D"]
+
+
+class TestBankNamingV012:
+    """v0.1.2 追加单：运行码模板 + display_name 同步 + 行号禁入。"""
+
+    async def test_display_name_sync_after_retain(self, wired, monkeypatch):
+        """retain 成功 → PATCH 卡片显示名（form agent_name），机读 id 不变。"""
+        _, captured, _ = wired
+        methods = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            methods.append((request.method, request.url.path, request.content.decode() if request.content else ""))
+            return httpx.Response(200, json={"bank_id": request.url.path.rsplit("/", 1)[-1], "success": True, "name": "x"})
+
+        from hindsight_client import HindsightClient, HindsightConfig as HC
+        client = HindsightClient(HC.from_env(), transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(plugin_main, "get_client", lambda overrides=None, **kw: client)
+        monkeypatch.setattr(plugin_main, "get_tool_config", lambda name: {"agent_code": "S376V5", "agent_name": "卡帕西知识库专家"})
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and out["banks"] == ["octop-S376V5"]
+        patch_calls = [m for m in methods if m[0] == "PATCH"]
+        assert len(patch_calls) == 1 and patch_calls[0][1] == "/v1/default/banks/octop-S376V5"
+        assert '"卡帕西知识库专家"' in patch_calls[0][2]
+        # 去重：第二次 retain 不再 PATCH
+        await plugin_main.memory_retain("y")
+        assert len([m for m in methods if m[0] == "PATCH"]) == 1
+
+    async def test_display_sync_failure_never_blocks(self, wired, monkeypatch):
+        """PATCH 失败仅 WARN，retain 主链照常成功。"""
+        from hindsight_client import HindsightClient, HindsightConfig as HC
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "PATCH":
+                return httpx.Response(404, json={"detail": "nope"})
+            return httpx.Response(200, json={"success": True})
+
+        client = HindsightClient(HC.from_env(), transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(plugin_main, "get_client", lambda overrides=None, **kw: client)
+        monkeypatch.setattr(plugin_main, "get_tool_config", lambda name: {"agent_code": "56XNNC", "agent_name": "main"})
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] is True  # 显示名同步失败不阻断
+
+    async def test_line_number_never_enters_bank_name(self, wired, monkeypatch):
+        """行号禁入：仅有 agent_id=行号 时不得产出 octop-1/octop-2 类 bank 名。"""
+        _, captured, _ = wired
+        monkeypatch.setattr(plugin_main, "_current_agent_id", lambda: "2")
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop/memories"  # 回退全局
+
+    def test_config_fields_include_identity(self, clean_env):
+        fields = []
+
+        class Ctx:
+            def tool(self, name, fn, *, description="", config_fields=None):
+                fields.append(config_fields)
+
+        plugin_main.setup(Ctx())
+        assert fields
+        for fl in fields:
+            assert {"agent_code", "agent_name"} <= {f["name"] for f in fl}

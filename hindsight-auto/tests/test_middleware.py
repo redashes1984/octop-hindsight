@@ -57,13 +57,15 @@ class FakeRequest:
 class FakeClient:
     """假客户端：记录 recall / retain_batch 调用。"""
 
-    def __init__(self, recall_results=None):
-        self.config = HindsightConfig()
+    def __init__(self, recall_results=None, config=None):
+        # 默认关模板（v0.1.1 断言基线：主库=全局）；镜像模板用例传 config 注入
+        self.config = config or HindsightConfig(bank_id_template='')
         self.degraded = False
         self.pending_retains = 0
         self.recall_calls: list[dict] = []
         self.retain_batches: list[list[dict]] = []
         self.retain_banks: list[str] = []
+        self.display_syncs: list[tuple[str, str]] = []
         self._results = recall_results if recall_results is not None else []
 
     async def recall(self, bank_id, query, **kw):
@@ -79,8 +81,14 @@ class FakeClient:
         self.retain_banks.append(bank_id)
         return True
 
-    def bank_for_agent(self, agent_id):  # 真客户端为同步方法
-        return f"octop-{agent_id}"
+    async def sync_display_name(self, bank_id, display_name):
+        if not display_name:
+            return False
+        self.display_syncs.append((bank_id, display_name))
+        return True
+
+    def bank_for_agent(self, agent_id, agent_name=None, agent_code=None):  # 与真客户端同链
+        return self.config.resolve_bank(agent_id, agent_name=agent_name, agent_code=agent_code)
 
     async def aclose(self):
         pass
@@ -433,7 +441,8 @@ class TestBuiltinMirror:
             item = client.retain_batches[0][0]
             assert item["context"] == "built-in memory mirror"
             assert "mirror:octop" in item["tags"]
-            assert client.retain_banks[0] == "octop-octop-main"  # own_bank 默认 true → 模板展开
+            # v0.1.2：Fake 模板关闭 → 镜像回退全局 bank（模板展开面由 V014/V012 用例覆盖）
+            assert client.retain_banks[0] == "octop"
             # n1 全等断言：content = (topic) [args.kind] fact，禁止混入会话分类标记
             assert item["content"] == "(infra) [world] 服务器在 rack-07"
             for cls in ("primary", "cron", "subagent"):
@@ -688,6 +697,8 @@ class TestKnobsV011:
             await m.abefore_model({"messages": s[:1]}, None)
             await m.aafter_model({"messages": s}, None)
             assert wait_batches(client, 2)
+            # v0.1.1：runtime 无 agent → _capture 回退 "default" → 默认模板展开
+            # v0.1.2 行号禁入：无 code/name → 主库位回退全局
             assert client.retain_banks == ["octop", "octop-b"]  # 写面扇出
             assert client.retain_batches[0][0]["content"] == client.retain_batches[1][0]["content"]
         finally:
@@ -771,6 +782,8 @@ class TestHotfixV012:
             assert wait_batches(client, 3)
             time.sleep(0.2)
             assert client.pending_retains == 0  # 扣减侧与入队侧对齐
+            # v0.1.1：默认模板展开主库位
+            # v0.1.2 行号禁入 → 主库位回退全局
             assert client.retain_banks == ["octop", "octop-b", "octop-c"]
         finally:
             release.set()
@@ -850,3 +863,145 @@ class TestLoaderIntegration:
         load_plugin_dir(Path(__file__).resolve().parents[1], install_deps=False)
         mod = sys.modules["harness_plugin_hindsight_auto"]
         assert mod._hc.__file__ == str(Path(__file__).resolve().parents[1] / "hindsight_client.py")
+
+
+# ---------------------------------------------------------- v0.1.4 分库模板主链消费
+
+class TestBankTemplateV014:
+    """真机分库探针修复：BANK_ID_TEMPLATE 主写入线消费 + 优先级链。"""
+
+    def test_resolve_bank_priority_chain(self):
+        """client 层链：explicit > 模板展开（清洗入法）> 全局。"""
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_id}")
+        assert cfg.resolve_bank("w1", explicit="octop-form") == "octop-form"      # explicit 压模板
+        assert cfg.resolve_bank("w1") == "octop-w1"                                # 模板展开
+        assert cfg.resolve_bank(None) == "octop"                                   # agent 缺失回退全局
+        assert cfg.resolve_bank("bad/../x") == "octop-bad-..-x"                    # v0.1.2 折叠清洗
+        assert cfg.resolve_bank("w1", explicit="  ") == "octop-w1"                 # 空 explicit 不算
+
+    def test_resolve_bank_empty_after_sanitize_warn(self, caplog):
+        """清洗后为空 → 回退全局 + WARN（链③触发面 v0.1.2 重定义）。"""
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="{agent_name}")
+        import logging
+        with caplog.at_level(logging.WARNING, logger="octop.hindsight"):
+            assert cfg.resolve_bank("!!! ???") == "octop"
+        assert "illegal bank name" in caplog.text
+
+    def test_resolve_bank_template_off(self):
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="")
+        assert cfg.resolve_bank("w1") == "octop"
+
+    async def test_auto_capture_writes_template_bank(self):
+        """auto 主落库线：agent 可得时主库=模板展开值。"""
+        client = FakeClient()
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_id}")
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "w1", "thread_id": "t9"}})
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-w1"]
+            assert client.retain_batches[0][0]["document_id"] == "octop-w1-t9"
+        finally:
+            m._atexit_flush()
+
+    async def test_auto_capture_fanout_template_plus_additional(self):
+        """扇出主库位=模板展开值，additional 原样。"""
+        client = FakeClient()
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_id}",
+                              additional_banks=["octop-b"])
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "w2"}})
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 2)
+            assert client.retain_banks == ["octop-w2", "octop-b"]
+        finally:
+            m._atexit_flush()
+
+    async def test_mirror_behavior_unchanged(self):
+        """镜像线兼容面：{agent_id} 旧模板照常展开（行号变量保留支持）。"""
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_id}")
+        client = FakeClient(config=cfg)
+        m = mw(client=client, config=cfg)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "备忘"}, "id": "c"},
+            runtime=SimpleNamespace(config={"configurable": {"agent_id": "w3"}}))
+
+        async def th(r):
+            return SimpleNamespace(content="saved")
+
+        try:
+            await m.awrap_tool_call(req, th)
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-w3"]
+        finally:
+            m._atexit_flush()
+
+
+from hindsight_client import sanitize_bank_name  # noqa: E402
+
+
+class TestSanitizeBankNameV012:
+    """追加单第 2 条：清洗纯函数 6 例钉死。"""
+
+    def test_case_ops_display_name(self):
+        assert sanitize_bank_name("Ops · 运维工程师") == "Ops-运维工程师"
+
+    def test_case_empty(self):
+        assert sanitize_bank_name("") == ""
+        assert sanitize_bank_name(None) == ""
+
+    def test_case_all_symbols(self):
+        assert sanitize_bank_name("!!! ??? ***") == ""
+
+    def test_case_long_truncated_48(self):
+        assert sanitize_bank_name("x" * 80) == "x" * 48
+
+    def test_case_chinese_passthrough(self):
+        assert sanitize_bank_name("  卡帕西知识库专家  ") == "卡帕西知识库专家"
+
+    def test_case_english_passthrough(self):
+        assert sanitize_bank_name("plain-en_1.2-3") == "plain-en_1.2-3"
+
+    def test_case_slash_and_multiws_fold(self):
+        assert sanitize_bank_name("中文直过/带斜杠") == "中文直过-带斜杠"
+        assert sanitize_bank_name("a  b\t\tc") == "a-b-c"
+
+    async def test_auto_capture_agent_name_template(self):
+        """auto 消费链：configurable.agent_name 入 {agent_name} 模板。"""
+        client = FakeClient()
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_name}")
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {
+            "agent_id": "a1", "agent_name": "卡帕西知识库专家", "thread_id": "t"}})
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-卡帕西知识库专家"]
+        finally:
+            m._atexit_flush()
+
+    async def test_mirror_uses_configurable_agent_name(self):
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_name}")
+        client = FakeClient(config=cfg)
+        m = mw(client=client, config=cfg)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "备忘"}, "id": "c"},
+            runtime=SimpleNamespace(config={"configurable": {"agent_id": "a2", "agent_name": "main"}}))
+
+        async def th(r):
+            return SimpleNamespace(content="saved")
+
+        try:
+            await m.awrap_tool_call(req, th)
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-main"]
+        finally:
+            m._atexit_flush()

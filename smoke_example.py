@@ -21,7 +21,9 @@ from types import SimpleNamespace
 
 BASE = os.environ.setdefault("HINDSIGHT_API_URL", "http://localhost:8888").rstrip("/")
 BANK = os.environ.setdefault("HINDSIGHT_BANK_ID", "octop-smoke")
-os.environ.setdefault("HINDSIGHT_MIRROR_TO_OWN_BANK", "false")  # 冒烟写入收进单一 bank
+os.environ.setdefault("HINDSIGHT_MIRROR_TO_OWN_BANK", "true")   # v0.1.2 镜像走模板链
+os.environ.setdefault("HINDSIGHT_AGENT_CODE", "OCTPSMK1")        # 冒烟身份=运行码形态
+os.environ.setdefault("HINDSIGHT_AGENT_NAME", "Octop 冒烟专家")
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "hindsight-tools"))
 sys.path.insert(1, str(HERE / "hindsight-auto"))
@@ -64,7 +66,8 @@ async def main():
         "冒烟示例：用户要求用 hindsight-auto 插件对接该 Hindsight 后端",
         context="smoke", tags=["smoke"]))
     assert r["ok"], r
-    print("[2] tools.memory_retain OK:", r)
+    assert r["banks"] == ["octop-OCTPSMK1"], f"tools 写面未消费运行码模板: {r}"
+    print("[2] tools.memory_retain OK（运行码模板+显示名同步）:", r)
 
     # ---- auto 包路径：召回注入 + 自动落库 + atexit flush
     mw = auto_main.HindsightMiddleware(client=client, config=cfg)
@@ -101,10 +104,34 @@ async def main():
 
     # ---- tools 页面/统计面
     r = json.loads(await tools_main.memory_bank_stats())
-    assert r["ok"] and r["stats"]["bank_id"] == BANK, r
+    # v0.1.2：stats 主库位=运行码模板展开（env AGENT_CODE=OCTPSMK1）
+    assert r["ok"] and r["stats"]["bank_id"] == "octop-OCTPSMK1", r
     print("[7] bank_stats OK:", {k: r["stats"][k] for k in list(r["stats"])[:4]})
     r = json.loads(await tools_main.memory_pages_list())
     print("[8] pages_list OK:", r["ok"], len(r.get("pages", [])), "页")
+
+    # ---- 主落库线分库模板探针（v0.1.2）：拦截 retain_batch 记录实际落库 + 显示名同步
+    banks_seen: list[str] = []
+    _orig_retain_batch = client.retain_batch
+
+    async def spy_retain_batch(bank, items, *, async_=True):
+        banks_seen.append(bank)
+        return await _orig_retain_batch(bank, items, async_=async_)
+
+    client.retain_batch = spy_retain_batch
+    mw3 = auto_main.HindsightMiddleware(client=client, config=cfg)
+    s_pre = {"messages": [HumanMessage(content="分库探针问题")]}
+    await mw3.abefore_model(s_pre, None)
+    await mw3.aafter_model({"messages": [
+        HumanMessage(content="分库探针问题"), AIMessage(content="探针答复")]},
+        SimpleNamespace(config={"configurable": {"agent_id": "probe-row"}}))
+    mw3._atexit_flush()
+    assert "octop-OCTPSMK1" in banks_seen, f"主落库线未消费运行码模板: {banks_seen}"
+    assert "probe-row" not in str(banks_seen), f"行号入 bank 名: {banks_seen}"
+    import urllib.request
+    with urllib.request.urlopen(f"{BASE}/v1/default/banks", timeout=8) as r_:
+        row = next((b for b in json.load(r_)["banks"] if b["bank_id"] == "octop-OCTPSMK1"), {})
+    print(f"[8.5] 运行码模板展开 OK: banks={banks_seen} display_name={row.get('name')!r}")
 
     # ---- 镜像线
     mreq = SimpleNamespace(

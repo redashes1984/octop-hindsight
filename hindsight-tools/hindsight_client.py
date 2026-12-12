@@ -47,7 +47,7 @@ logger = logging.getLogger("octop.hindsight")
 ENV = "HINDSIGHT_"  # 全部配置键共用前缀
 DEFAULT_API_URL = "https://api.hindsight.ai"  # 官方云默认（SPEC §5 发行口径）；自托管用 HINDSIGHT_API_URL 显式覆盖
 DEFAULT_BANK_ID = "octop"
-DEFAULT_BANK_ID_TEMPLATE = "octop-{agent_id}"
+DEFAULT_BANK_ID_TEMPLATE = "octop-{agent_code}"  # v0.1.2 运行码（API "agent_id" 字段，如 56XNNC）；{agent_name} 可读名、{agent_id} 行号（不建议命名）保留兼容
 DEFAULT_BUDGET = "mid"
 DEFAULT_REFLECT_BUDGET = ""  # 空 = 跟随 recall budget
 DEFAULT_MEMORY_MODE = "tools"  # tools=注入+工具 / context=仅注入（无工具面）
@@ -193,6 +193,30 @@ def parse_session_context(raw: Any) -> str:
 
 # ---------------------------------------------------------------- 配置面
 
+# 真机分库探针（v0.1.4）：bank 命名安全字符集，模板展开结果须全匹配
+# bank 清洗后允许集：Unicode 词字符（含中文）+ -._（Hindsight bank id 实测支持中文）
+_BANK_KEEP_RE = re.compile(r"[^\w.-]+", re.UNICODE)
+# 连续空白 / · / 斜杠 → 折叠为单 '-'
+_BANK_FOLD_RE = re.compile(r"[\s·/]+", re.UNICODE)
+_BANK_MAX_LEN = 48
+BANK_SAFE_RE = re.compile(r"[\w.-]+", re.UNICODE)
+
+
+def sanitize_bank_name(raw: str) -> str:
+    """bank 显示名清洗（v0.1.2，纯函数）：strip → 连续空白/·// 折叠为单 - →
+    仅保留 Unicode 词字符 + -._ → 去首尾 - → 空则返回 ""（调用侧回退）→ 截 48。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = _BANK_FOLD_RE.sub("-", text)
+    text = _BANK_KEEP_RE.sub("", text)
+    text = text.strip("-")
+    if not text:
+        return ""
+    return text[:_BANK_MAX_LEN]
+
+
 @dataclass
 class HindsightConfig:
     """SPEC §4.1–4.6 全量键面（embedded 形态豁免项不在内）。"""
@@ -201,6 +225,9 @@ class HindsightConfig:
     api_url: str = DEFAULT_API_URL
     bank_id: str = DEFAULT_BANK_ID
     bank_id_template: str = DEFAULT_BANK_ID_TEMPLATE
+    # v0.1.2 身份注入（b12 官方 loader 未向 configurable 注入 code/name，取证见 README）
+    agent_code: str = ""
+    agent_name: str = ""
     api_key: str = ""
     # 召回线（§4.2）
     auto_recall: bool = True
@@ -255,18 +282,64 @@ class HindsightConfig:
     page_tools: bool = True
     page_create_tool: bool = False
 
-    def write_banks(self) -> list[str]:
-        """写面 bank 列表 = 主 bank + additional_banks（去重保序）。
+    def resolve_bank(self, agent_id: str | None = None, explicit: str | None = None,
+                     agent_name: str | None = None, agent_code: str | None = None) -> str:
+        """主写入/读取 bank 解析（v0.1.2：运行码优先，行号禁入命名变量）。
+
+        优先级链：explicit（表单/工具参数 bank_id）> bank_id_template 展开 > bank_id 全局。
+        模板变量取值（全部经 sanitize_bank_name）：
+          {agent_code} = 运行码（API/DB 的 agent_id 字段，如 56XNNC）；
+          {agent_name} = 显示名，取不到回退运行码（不回退行号——棣民 12-12 定案，
+                         行号非官方身份面，12-08 WS 行号 403 前科）；
+          {agent_id}   = 行号，兼容保留，README 标注不建议用于命名。
+        回退链（追加单口径）：code 取不到 → {agent_name} 用 name（无 name 用 code）→
+        展开变量齐空 → 全局 bank_id + WARN。行号不参与 code/name 回退。
+        """
+        if explicit and str(explicit).strip():
+            return str(explicit).strip()
+        tmpl = self.bank_id_template
+        if tmpl and "{agent_" in tmpl:
+            code = sanitize_bank_name(agent_code or "")
+            name = sanitize_bank_name(agent_name or "")
+            values = {
+                "agent_code": code or name,          # 回退链：code→name（追加单第 2 条）
+                "agent_name": name or code,          # name→code，绝不到行号
+                "agent_id": sanitize_bank_name(agent_id or ""),  # 兼容面（行号，不建议命名）
+            }
+            required = [v for v in ("agent_code", "agent_name", "agent_id") if "{" + v + "}" in tmpl]
+            if not all(values[v] for v in required):
+                logger.warning(
+                    "hindsight: bank_id_template %r needs identity (%s) unavailable — "
+                    "illegal bank name after sanitize, falling back to bank_id=%s",
+                    tmpl, ",".join(v for v in required if not values[v]), self.bank_id,
+                )
+                return self.bank_id  # 链③：身份不可得（行号不参与 code/name 回退）
+            expanded = tmpl.format(**values).strip()
+            if expanded and BANK_SAFE_RE.fullmatch(expanded):
+                return expanded
+            logger.warning(
+                "hindsight: bank_id_template %r expanded to illegal bank name %r "
+                "(kept set [\\w.-], max %d) — falling back to bank_id=%s",
+                tmpl, expanded, _BANK_MAX_LEN, self.bank_id,
+            )
+        return self.bank_id
+
+    def write_banks(self, agent_id: str | None = None, explicit: str | None = None,
+                    agent_name: str | None = None, agent_code: str | None = None) -> list[str]:
+        """写面 bank 列表 = 解析后主 bank + additional_banks（去重保序）。
 
         n3 语义注记：tools 侧扇出为尽力而为——主库失败不短路附加库，
         部分成功即 ok:true（与 Hermes「主库失败即止」不同，特此披露）；
         auto 线 flush 逐库重试/丢弃互不影响。
         """
-        return list(dict.fromkeys([self.bank_id] + self.additional_banks))
+        return list(dict.fromkeys(
+            [self.resolve_bank(agent_id, explicit, agent_name, agent_code)] + self.additional_banks))
 
-    def read_banks(self) -> list[str]:
+    def read_banks(self, agent_id: str | None = None, explicit: str | None = None,
+                   agent_name: str | None = None, agent_code: str | None = None) -> list[str]:
         """读面 bank 列表 = 写面 + recall_additional_banks（只读库排最后）。"""
-        return list(dict.fromkeys(self.write_banks() + self.recall_additional_banks))
+        return list(dict.fromkeys(
+            self.write_banks(agent_id, explicit, agent_name, agent_code) + self.recall_additional_banks))
 
     @classmethod
     def from_env(cls, overrides: dict[str, Any] | None = None) -> "HindsightConfig":
@@ -303,6 +376,8 @@ class HindsightConfig:
             api_url=str(ov.get("api_url") or env_str("API_URL", DEFAULT_API_URL)).rstrip("/"),
             bank_id=str(ov.get("bank_id") or env_str("BANK_ID", DEFAULT_BANK_ID)) or DEFAULT_BANK_ID,
             bank_id_template=env_str("BANK_ID_TEMPLATE", DEFAULT_BANK_ID_TEMPLATE),
+            agent_code=str(ov.get("agent_code") or env_str("AGENT_CODE", "")).strip(),
+            agent_name=str(ov.get("agent_name") or env_str("AGENT_NAME", "")).strip(),
             api_key=str(ov.get("api_key") or env_str("API_KEY", "")),
             auto_recall=env_bool("AUTO_RECALL", True),
             memory_mode=mode,
@@ -363,19 +438,41 @@ class HindsightClient:
         self._lock = threading.Lock()
         self._degraded = False  # 401/403 后进入无记忆模式
         self._degrade_logged = False
+        self._dn_synced: set[tuple[str, str]] = set()  # display_name 同步去重（bank,name）
         self.pending_retains = 0  # 队列在途计数，供 prefetch_waits_for_retain 消费
 
     @property
     def degraded(self) -> bool:
         return self._degraded
 
-    def bank_for_agent(self, agent_id: str) -> str:
-        """bank_id_template 展开 {agent_id}（镜像线 per-agent bank 用）。"""
-        try:
-            bank = self.config.bank_id_template.format(agent_id=agent_id)
-        except (KeyError, IndexError):
-            bank = self.config.bank_id
-        return bank.strip() or self.config.bank_id
+    def bank_for_agent(self, agent_id: str, agent_name: str | None = None,
+                       agent_code: str | None = None) -> str:
+        """镜像线 per-agent bank（实现并入 resolve_bank 统一优先级链）。"""
+        return self.config.resolve_bank(agent_id, agent_name=agent_name, agent_code=agent_code)
+
+    async def set_bank_display_name(self, bank_id: str, display_name: str) -> bool:
+        """PATCH /v1/default/banks/{id} {"name":…} 同步 WebUI 卡片显示名（v0.1.2）。
+
+        真机实测回执：PATCH 200 + list 读回 name 生效（见 0.1.2 审计链）。
+        失败仅 WARN（_request 内置静默面），不阻断写入主链。
+        """
+        if not display_name:
+            return False
+        data = await self._request(
+            "PATCH", f"/v1/default/banks/{quote(bank_id, safe='')}",
+            body={"name": display_name}, read_timeout=self.config.timeout,
+        )
+        return isinstance(data, dict) and data.get("bank_id") == bank_id
+
+    async def sync_display_name(self, bank_id: str, display_name: str) -> bool:
+        """写成功后同步卡片显示名；同 (bank,name) 进程内去重，失败不记（下轮重试）。"""
+        key = (bank_id, display_name)
+        if not display_name or key in self._dn_synced:
+            return False
+        ok = await self.set_bank_display_name(bank_id, display_name)
+        if ok:
+            self._dn_synced.add(key)
+        return ok
 
     # ------------------------------------------------------------ 底层
 

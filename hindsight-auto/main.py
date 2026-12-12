@@ -265,7 +265,11 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         if mirror_kind == "subagent" and not cfg.retain_kanban:
             return
         agent_id = str(configurable.get("agent_id") or "default")
-        bank = self._client.bank_for_agent(agent_id) if cfg.mirror_to_own_bank else cfg.bank_id
+        bank = (self._client.bank_for_agent(
+                    agent_id,
+                    str(configurable.get("agent_name") or "") or cfg.agent_name or None,
+                    str(configurable.get("agent_code") or "") or cfg.agent_code or None,
+                ) if cfg.mirror_to_own_bank else cfg.bank_id)
         tags = list(dict.fromkeys(["mirror:octop"] + cfg.retain_tags))
         body = f"[{fact_kind}] {fact}" if fact_kind else fact  # n1：只带 args.kind
         if topic:
@@ -485,6 +489,11 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
                 "tags": list(cfg.retain_tags),
                 "document_id": f"octop-{agent_id}-{thread_id}",
                 "timestamp": _now_iso(),
+                # v0.1.2 身份随队：code/name 优先取 configurable（前向兼容键名，
+                # b12 未注入则空），空值由 cfg 环境级兜底（resolve 调用点）
+                "agent_id": agent_id,
+                "agent_name": str(configurable.get("agent_name") or ""),
+                "agent_code": str(configurable.get("agent_code") or ""),
             }
             if cfg.retain_strategy:
                 item["strategy"] = cfg.retain_strategy
@@ -556,12 +565,34 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
                 return
             self._loop.call_soon_threadsafe(self._queue.put_nowait, item)
             # n2：无显式 bank 的转写条目 flush 时扇出 write_banks，入队按库数计账
-            fanout = len(self._config.write_banks()) if not item.get("bank") else 1
+            fanout = (len(self._identity_banks(item)) if not item.get("bank") else 1)
             self._client.pending_retains = getattr(self._client, "pending_retains", 0) + fanout
             if indicator:
                 logger.info("👁 %s", indicator)
         except Exception:
             logger.warning("hindsight-auto: enqueue failed", exc_info=True)
+
+    def _identity_banks(self, item: dict[str, Any]) -> list[str]:
+        """转写条目的写面库列表（v0.1.2）：code/name 条目值 > cfg 环境值。"""
+        cfg = self._config
+        return cfg.write_banks(
+            agent_id=item.get("agent_id"),
+            agent_name=item.get("agent_name") or cfg.agent_name,
+            agent_code=item.get("agent_code") or cfg.agent_code,
+        )
+
+    def _display_for(self, item: dict[str, Any]) -> str:
+        """卡片显示名（真名优先，运行码兜底不上卡片）。"""
+        return str(item.get("agent_name") or self._config.agent_name or "")
+
+    async def _sync_display_names(self, banks: list[str], items: list[dict[str, Any]]) -> None:
+        """写成功后同步 bank 卡片显示名（失败仅 WARN，不阻断）。"""
+        display = next((self._display_for(i) for i in items if self._display_for(i)), "")
+        for bank in banks:
+            try:
+                await self._client.sync_display_name(bank, display)
+            except Exception:  # pragma: no cover
+                pass
 
     def _submit_sync(self, item: dict[str, Any]) -> Any:
         """retain_async=false：投递协程到 writer loop 并返回 concurrent Future。"""
@@ -633,9 +664,9 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         """
         by_bank: dict[str, list[dict[str, Any]]] = {}
         for item in batch:
-            # 显式 bank（镜像线模板展开）单点投递；转写条目扇出写面列表
+            # 显式 bank（镜像线）单点投递；转写条目扇出「模板解析后主库 + additional」
             explicit = item.pop("bank", None)
-            banks = [explicit] if explicit else self._config.write_banks()
+            banks = [explicit] if explicit else self._identity_banks(item)
             for bank in banks:
                 by_bank.setdefault(bank, []).append(item)
         for bank, items in by_bank.items():
@@ -645,6 +676,8 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
                 ok = await self._flush_group(bank, items)
             if not ok:
                 logger.warning("hindsight-auto: retain batch dropped (%d items, bank=%s)", len(items), bank)
+            else:
+                await self._sync_display_names([bank], items)  # v0.1.2 机读 id + 人读名
             self._client.pending_retains = max(0, getattr(self._client, "pending_retains", 0) - len(items))
 
     async def _flush_group(self, bank: str, items: list[dict[str, Any]]) -> bool:

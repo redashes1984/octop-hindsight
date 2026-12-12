@@ -1,5 +1,5 @@
 id: hindsight-tools
-version: 0.1.0
+version: 0.1.2
 name: 记忆工具
 description: "Explicit long-term memory tools for Octop agents backed by the Hindsight API (official cloud by default, self-hosted via HINDSIGHT_API_URL): retain / recall / reflect / pages / stats. Bilingual docs in README."
 kind: tool
