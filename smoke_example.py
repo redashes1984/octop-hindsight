@@ -23,7 +23,7 @@ BASE = os.environ.setdefault("HINDSIGHT_API_URL", "http://localhost:8888").rstri
 BANK = os.environ.setdefault("HINDSIGHT_BANK_ID", "octop-smoke")
 os.environ.setdefault("HINDSIGHT_MIRROR_TO_OWN_BANK", "true")   # v0.1.2 镜像走模板链
 os.environ.setdefault("HINDSIGHT_AGENT_CODE", "OCTPSMK1")        # 冒烟身份=运行码形态
-os.environ.setdefault("HINDSIGHT_AGENT_NAME", "Octop 冒烟专家")
+os.environ.setdefault("HINDSIGHT_AGENT_NAME", "冒烟专家")  # v0.1.6：显示名出口统一拼 Octop- 前缀
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "hindsight-tools"))
 sys.path.insert(1, str(HERE / "hindsight-auto"))

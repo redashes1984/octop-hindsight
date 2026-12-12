@@ -1070,3 +1070,68 @@ class TestIdentityV013:
         finally:
             reset_identity_resolver_for_tests()
             m._atexit_flush()
+
+
+class TestWsPassthroughV015:
+    async def test_capture_ws_form_code_direct(self):
+        """WS 形态端到端：configurable.agent_id=运行码（无库环境）→ 直通建库。"""
+        monkey_off = None
+        client = FakeClient()
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_code}")
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "S376V5", "thread_id": "t"}})
+        import hindsight_client as hc
+        hc.reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-S376V5"]  # 20:14 事故场景正向锁
+        finally:
+            hc.reset_identity_resolver_for_tests()
+            m._atexit_flush()
+
+
+class TestDisplayPrefixV016:
+    async def test_auto_display_sync_prefixes(self):
+        """D1：auto 线显示名同步统一带框架前缀（FakeClient 汇聚点断言）。"""
+        import sqlite3
+        client = FakeClient()
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_code}")
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "2", "agent_name": "卡帕西知识库专家"}})
+        import hindsight_client as hc
+        hc.reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 1)
+            # 回退链：无库行号翻译空 → {agent_code} 位用显示名（绝不到裸行号 2）
+            assert client.retain_banks == ["octop-卡帕西知识库专家"]
+            assert client.display_syncs == [("octop-卡帕西知识库专家", "卡帕西知识库专家")]  # 原名入 Fake，前缀在真链单点
+        finally:
+            hc.reset_identity_resolver_for_tests()
+            m._atexit_flush()
+
+    async def test_real_client_display_prefix_single_point(self):
+        """D1 单点：真 client.sync_display_name 出口拼前缀（三链汇聚验证）。"""
+        from hindsight_client import HindsightClient, HindsightConfig
+        patches = []
+
+        def handler(request):
+            import json as _j
+            if request.method == "PATCH":
+                patches.append(_j.loads(request.content))
+            return httpx.Response(200, json={"bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        import httpx as _httpx
+        client = HindsightClient(HindsightConfig.from_env(), transport=_httpx.MockTransport(handler))
+        try:
+            ok = await client.sync_display_name("octop-S376V5", "卡帕西知识库专家")
+            assert ok and patches == [{"name": "Octop-卡帕西知识库专家"}]
+            ok2 = await client.sync_display_name("octop-S376V5", "卡帕西知识库专家")  # TTL 窗去重
+            assert ok2 is False and len(patches) == 1
+        finally:
+            await client.aclose()

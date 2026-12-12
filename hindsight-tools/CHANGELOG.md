@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.1.7] — 2026-12-12
+- 发3 修复（父会话三发验收 3/4）：运行码直通分支返回 name=""（v0.1.6 为远端
+  无库形态省 IO 的偏差）在 CT111 同机场景使新库卡片显示裸码 octop-S376V5、
+  无 Octop- 前缀中文名（20:31 读回实锤）。判据入册：**直通形态的显示名=同机
+  契约必需，非 IO 可省项**。
+- 修法：translate 直通分支本机 DB 可读（_resolve_db_path 有值）时补一条
+  参数化 `SELECT name FROM agents WHERE agent_id=?`（同 mode=ro、同 LRU-64/
+  30s TTL 缓存、异常静默）；无库/查无=维持空名——远端形态行为不变，v0.1.6
+  deviation 场景显式保留为回归用例。PG 链同款 by_code 反查。
+  Runtime-code passthrough now backfills the display name from a readable
+  local store (parameterized SELECT, same read-only + cache discipline);
+  remote/no-DB environments keep the empty-name behavior pinned by tests.
+
+## [0.1.6] — 2026-12-12
+- D1 显示名框架前缀：WebUI 卡片名统一 `Octop-<原名>`（幂等：已带前缀不重复拼；
+  strip 后判定）。client 单点 `display_with_prefix` 于 sync_display_name 汇聚，
+  镜像/tools/auto 三链同步生效；bank id 的 octop- 小写前缀不变（机读面）。
+- D2 验收判据修正（父会话探针形态误用自纠）：20:14 事故发生在 **auto
+  middleware 线**（configurable.agent_id=运行码），而 WS 重放探针打在 tools 线
+  （current_log_agent_id contextvar，不吃 configurable）——探针形态≠事故形态，
+  v0.1.5 的 auto 线直通用例（test_capture_ws_form_code_direct）才是事故原形锁。
+  判据纪律入条：**探针必须打在事故现场代码线**。本轮补齐两线直通面
+  （tools logging_scope 等价用例 + auto 原用例复跑）与 display 前缀三链验证。
+  Display names now carry the `Octop-` framework prefix (idempotent, single
+  convergence point). Acceptance-probe discipline fix: the 20:14 incident
+  lives on the auto middleware line; the v0.1.5 tools-line probe did not
+  exercise it — both lines now pinned by dedicated passthrough tests.
+
+## [0.1.5] — 2026-12-12
+真机 WS 人测双修（journal 20:14:34 RETAIN_BATCH START: octop 实锤驱动）。
+- M1 身份链 WS 盲区：生产 WS 会话的 configurable.agent_id=运行码（S376V5 形态，
+  非行号），v0.1.4 translate 只认纯数字 → 直通缺失 → 落全局 bank。修复：
+  translate 入口加运行码直通判据 `^[A-Z0-9]{6}$` 且含字母 → (输入码, "")；
+  纯数字仍走行号查库链，两形态互斥判据测试钉死（'123456' 不直通、小写不直通、
+  5/7 位不直通）。行号探针全绿曾掩盖 WS 形态——判据级盲区入 CHANGELOG 教训。
+- M2 display_name 去重 TTL 化（棣民 20:11 确认）：(bank,name) 永久去重集在
+  删库重建场景名字哑巴 → 60s TTL 重发窗 + LRU 256；测试锁 TTL 内不重发/
+  过期重发/新实例首写带名三态。
+- 测试 +7（tools 6 / auto 1）：直通命中/数字豁免/近邻不直通/e2e WS 形态建库/
+  dn 三态/auto capture WS 端到端。
+  WS-form runtime codes now pass through identity translation (regex-gated,
+  mutually exclusive with the numeric row chain); display_name sync is a
+  60s TTL window so bank re-creation re-applies the human-readable name.
+
 ## [0.1.4] — 2026-12-12
 零配置路径解析微修（发行形态缺陷，CT111 v0.1.3 终验 PASS 后发行面复查发现）。
 - 缺陷：IdentityResolver._resolve_db_path 无 OCTOP_HOME 的 fallback 返回

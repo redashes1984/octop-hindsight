@@ -102,8 +102,8 @@ export HINDSIGHT_BANK_ID="octop"
 |---|---|---|---|
 | REFLECT_TAGS | （空） | reflect 标签过滤，透传 /reflect body（空=全库推理） | `user,proj` |
 | REFLECT_TAGS_MATCH | `any` | reflect 标签匹配模式 | `all` |
-| AGENT_CODE | （空） | 运行码：**默认自动识别**（本机 octop.db 只读翻译行号→码，OCTOP_HOME/DATABASE_URL 自适应），表单 agent_code > 此 env > 自动 | `56XNNC` |
-| AGENT_NAME | （空） | 显示名：默认自动识别（同翻译链的 name 列），表单 agent_name > 此 env > 自动；进 {agent_name} 变量并同步 bank 卡片 display_name | `Ops · 运维工程师` |
+| AGENT_CODE | （空） | 运行码：**默认自动识别**——WS 生产会话直通（configurable 给 6 位运行码即采用，v0.1.5）+ 行号查库翻译（sqlite RO/PG）双链；表单 > env > 自动 | `56XNNC` |
+| AGENT_NAME | （空） | 显示名：默认自动识别（同翻译链的 name 列），表单 agent_name > 此 env > 自动；进 {agent_name} 变量并同步 bank 卡片 display_name——**WebUI 统一显示为 `Octop-<原名>`**（幂等拼接，v0.1.6；bank id 的 octop- 机读前缀不变） | `Ops · 运维工程师` |
 | ADDITIONAL_BANKS | （空） | 多库扇出：额外读写库列表（逗号分隔保序去重）。tools 写面=尽力而为部分成功（主库失败不短路附加库，与 Hermes「主库失败即止」不同）；auto 线逐库独立重试 | `team,project-x` |
 | RECALL_ADDITIONAL_BANKS | （空） | 只读召回库列表（排写面之后） | `shared-lib` |
 | TIMEOUT | `10.0` | retain/通用请求 read 超时秒数（连接 5s/recall 15s/reflect 90s 链固定） | `30` |
@@ -125,7 +125,9 @@ sqlite URI `mode=ro` 强制（禁写禁 DDL，timeout 2s，单条 SELECT，LRU-6
 路径统一 `<base>/octop.db` 且以文件存在为判据（`OCTOP_HOME` 指定 base，缺省 `~/.octop`；目录在而文件不在=静默回退，v0.1.4 修复桌面形态）；env `DATABASE_URL` 以
 `postgres://` 开头（octop.service 注入形态）时 psycopg 只读懒连接。
 零凭据出网、任何失败静默回退全局 bank。行号本身**永不**用作 bank 名。
-翻译优先级：表单 agent_code/agent_name > HINDSIGHT_AGENT_CODE/NAME > 自动翻译。
+翻译优先级：表单 agent_code/agent_name > HINDSIGHT_AGENT_CODE/NAME > 自动识别。
+自动识别双形态（v0.1.5 互斥判据）：`^[A-Z0-9]{6}$` 含字母=运行码直通（v0.1.7：本机 DB 可读时反查显示名，远端维持空名）；纯数字=行号查库。
+display_name 同步为 60s TTL 重发窗（删库重建后名字自动恢复，v0.1.5）。
 
 ## 故障降级行为
 

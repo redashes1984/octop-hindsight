@@ -520,7 +520,7 @@ class TestBankNamingV012:
         assert out["ok"] and out["banks"] == ["octop-S376V5"]
         patch_calls = [m for m in methods if m[0] == "PATCH"]
         assert len(patch_calls) == 1 and patch_calls[0][1] == "/v1/default/banks/octop-S376V5"
-        assert '"卡帕西知识库专家"' in patch_calls[0][2]
+        assert '"Octop-卡帕西知识库专家"' in patch_calls[0][2]  # v0.1.6 框架前缀
         # 去重：第二次 retain 不再 PATCH
         await plugin_main.memory_retain("y")
         assert len([m for m in methods if m[0] == "PATCH"]) == 1
@@ -683,3 +683,180 @@ class TestIdentityPathV014:
         r = IdentityResolver(env={"OCTOP_HOME": str(d)})
         assert r._resolve_db_path() is None
         assert r.translate("1") == ("", "")
+
+
+class TestWsPassthroughV015:
+    """M1：WS 生产形态运行码直通（journal 20:14 实锤盲区）。"""
+
+    def test_runtime_code_passthrough(self, idb):
+        r = IdentityResolver(db_path=str(idb))
+        # v0.1.7 语义演进：同机 DB 可读时直通反查显示名（fixture 行 2=S376V5）；
+        # 无库/查无形态由 TestCodeNameBackfillV017 钉死（v0.1.6 行为保留）
+        assert r.translate("S376V5") == ("S376V5", "卡帕西知识库专家")
+
+    def test_pure_digits_stay_row_chain(self, idb):
+        """互斥判据：6 位纯数字='123456' 仍走行号链（查无此行=空），不直通。"""
+        r = IdentityResolver(db_path=str(idb))
+        assert r.translate("123456") == ("", "")
+        assert r.translate("1") == ("56XNNC", "main")  # 行号链在位
+
+    def test_near_miss_not_passthrough(self, idb):
+        r = IdentityResolver(db_path=str(idb))
+        for junk in ("s376v5", "S376V", "S376V55", "OPS · X", "56XNN"):
+            assert r.translate(junk) == ("", ""), junk
+
+    async def test_e2e_ws_form_code_lands_template_bank(self, wired, monkeypatch):
+        """端到端 WS 形态：agent_id=运行码 → octop-{码}（journal 复现场景）。"""
+        _, captured, _ = wired
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")
+        monkeypatch.setattr(plugin_main, "_current_agent_id", lambda: "TF4G7D")
+        out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop-TF4G7D/memories"
+
+
+class TestDisplayTtlV015:
+    """M2：display_name 去重 TTL 化（删库重建不再名字哑巴）。"""
+
+    async def test_dn_no_resend_within_ttl(self, wired, monkeypatch):
+        client, _, _ = wired  # wired 已带 PATCH 记录？无——本测试自建
+        from hindsight_client import HindsightClient, HindsightConfig as HC
+        patches = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "PATCH":
+                patches.append(request.url.path)
+            return httpx.Response(200, json={"success": True, "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        client = HindsightClient(HC.from_env(), transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(plugin_main, "get_client", lambda overrides=None, **kw: client)
+        monkeypatch.setattr(plugin_main, "get_tool_config", lambda name: {"agent_code": "56XNNC", "agent_name": "main"})
+        await plugin_main.memory_retain("a")
+        await plugin_main.memory_retain("b")
+        assert len(patches) == 1  # TTL 窗内不重发
+
+    async def test_dn_resend_after_ttl(self, wired, monkeypatch):
+        from hindsight_client import HindsightClient, HindsightConfig as HC
+        patches = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "PATCH":
+                patches.append(1)
+            return httpx.Response(200, json={"success": True, "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        client = HindsightClient(HC.from_env(), transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(plugin_main, "get_client", lambda overrides=None, **kw: client)
+        monkeypatch.setattr(plugin_main, "get_tool_config", lambda name: {"agent_code": "56XNNC", "agent_name": "main"})
+        await plugin_main.memory_retain("a")
+        client._dn_synced[("octop-56XNNC", "Octop-main")] -= 61  # 推过期（v0.1.6 规范键）
+        await plugin_main.memory_retain("b")
+        assert len(patches) == 2  # 过期重发
+
+    async def test_dn_first_send_after_bank_recreate(self, wired, monkeypatch):
+        """删库重建=新进程语义：新 client 实例首写带名（永久集缺陷回归位）。"""
+        from hindsight_client import HindsightClient, HindsightConfig as HC
+        patches = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "PATCH":
+                patches.append(request.url.path)
+            return httpx.Response(200, json={"success": True, "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        def new_client():
+            return HindsightClient(HC.from_env(), transport=httpx.MockTransport(handler))
+
+        monkeypatch.setattr(plugin_main, "get_client", lambda overrides=None, **kw: new_client())
+        monkeypatch.setattr(plugin_main, "get_tool_config", lambda name: {"agent_code": "56XNNC", "agent_name": "main"})
+        await plugin_main.memory_retain("a")
+        await plugin_main.memory_retain("b")  # 新实例=删库重建后首写
+        assert len(patches) == 2
+
+
+class TestDisplayPrefixAndWsV016:
+    """D1 框架前缀（幂等）+ D2 tools 线 WS 等价直通。"""
+
+    async def test_display_prefix_applied_and_idempotent(self, wired, monkeypatch):
+        from hindsight_client import HindsightClient, HindsightConfig as HC
+        bodies = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "PATCH":
+                bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"success": True, "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        def new_client():
+            return HindsightClient(HC.from_env(), transport=httpx.MockTransport(handler))
+
+        monkeypatch.setattr(plugin_main, "get_client", lambda overrides=None, **kw: new_client())
+        monkeypatch.setattr(plugin_main, "get_tool_config",
+                            lambda name: {"agent_code": "S376V5", "agent_name": "卡帕西知识库专家"})
+        await plugin_main.memory_retain("a")
+        assert bodies == [{"name": "Octop-卡帕西知识库专家"}]  # 拼接
+        # 幂等：原名已带前缀不重复拼（换新 client=新去重窗）
+        monkeypatch.setattr(plugin_main, "get_tool_config",
+                            lambda name: {"agent_code": "S376V5", "agent_name": "Octop-卡帕西知识库专家"})
+        await plugin_main.memory_retain("b")
+        assert bodies[1] == {"name": "Octop-卡帕西知识库专家"}
+
+    def test_display_prefix_pure_fn(self):
+        from hindsight_client import display_with_prefix as dw
+        assert dw("main") == "Octop-main"
+        assert dw(" Octop-main ") == "Octop-main"  # strip + 幂等
+        assert dw("") == ""
+        assert dw("octop-小写") == "Octop-octop-小写"  # 仅精确匹配框架前缀
+
+    @pytest.mark.skipif(not _HAS_HARNESS, reason="需 octop-harness clone（logging_scope）")
+    async def test_tools_ws_form_direct(self, wired, monkeypatch):
+        """D2②：tools 线 WS 等价形态=logging_scope(运行码) → 直通建库。"""
+        sys.path.insert(0, str(HARNESS_SRC))
+        from octop_harness.observability.logging import logging_scope
+
+        _, captured, _ = wired
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")
+        with logging_scope("TF4G7D"):
+            out = json.loads(await plugin_main.memory_retain("x"))
+        assert out["ok"] and captured[0][0] == "/v1/default/banks/octop-TF4G7D/memories"
+
+
+class TestCodeNameBackfillV017:
+    """v0.1.7 发3 修复：直通形态同机反查显示名（远端行为保留）。"""
+
+    def test_passthrough_backfills_name_from_local_db(self, tmp_path):
+        db = tmp_path / "octop.db"
+        _make_agents_db(str(db), rows=((2, "S376V5", "卡帕西知识库专家"),))
+        r = IdentityResolver(db_path=str(db))
+        assert r.translate("S376V5") == ("S376V5", "卡帕西知识库专家")  # 发3 判据
+        from hindsight_client import display_with_prefix
+        assert display_with_prefix(r.translate("S376V5")[1]) == "Octop-卡帕西知识库专家"
+
+    def test_passthrough_no_db_keeps_empty_name(self, idb):
+        """v0.1.6 deviation 场景保留：无库/查无 → 直通名仍空，码不毁。"""
+        r = IdentityResolver(db_path="/nonexistent/octop.db")
+        assert r.translate("S376V5") == ("S376V5", "")
+
+    async def test_e2e_passthrough_display_with_prefix(self, wired, monkeypatch, tmp_path):
+        """端到端发3 形态：直通 + 同机反查 + 前缀出口 = Octop-卡帕西知识库专家。"""
+        db = tmp_path / "octop.db"
+        _make_agents_db(str(db), rows=((2, "S376V5", "卡帕西知识库专家"),))
+        from hindsight_client import HindsightClient, HindsightConfig as HC
+        bodies = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "PATCH":
+                bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"success": True, "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        client = HindsightClient(HC.from_env(), transport=httpx.MockTransport(handler))
+        monkeypatch.setattr(plugin_main, "get_client", lambda overrides=None, **kw: client)
+        monkeypatch.setattr(plugin_main, "get_tool_config", lambda name: {})
+        monkeypatch.setattr(plugin_main, "_current_agent_id", lambda: "S376V5")
+        reset_identity_resolver_for_tests(db_path=str(db))
+        try:
+            out = json.loads(await plugin_main.memory_retain("x"))
+            assert out["ok"] and out["banks"] == ["octop-S376V5"]
+            assert bodies == [{"name": "Octop-卡帕西知识库专家"}]  # 反查名+前缀
+        finally:
+            reset_identity_resolver_for_tests()

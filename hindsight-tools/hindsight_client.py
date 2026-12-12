@@ -202,6 +202,22 @@ def parse_session_context(raw: Any) -> str:
 
 _IDENTITY_TTL = 30.0
 _IDENTITY_LRU = 64
+# 运行码形态（真机取证：6 位大写字母数字，Octop 专家卡片码）
+_CODE_RE = re.compile(r"[A-Z0-9]{6}")
+_DN_SYNC_TTL = 60.0
+_DN_SYNC_MAX = 256
+# D1（v0.1.6）：WebUI 卡片显示名统一框架前缀（bank id 的 octop- 前缀不受影响）
+DISPLAY_PREFIX = "Octop-"
+
+
+def display_with_prefix(name: str) -> str:
+    """显示名规范：strip → 幂等拼 `Octop-` 前缀（已带不重复拼）。"""
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    if text.startswith(DISPLAY_PREFIX):
+        return text
+    return DISPLAY_PREFIX + text
 
 
 class IdentityResolver:
@@ -229,9 +245,17 @@ class IdentityResolver:
         return str(candidate) if candidate.is_file() else None
 
     def translate(self, row_id: str) -> tuple[str, str]:
-        """行号串 → (运行码, 显示名)；不可识别/任何失败 → ("", "")。永不抛。"""
+        """身份串 → (运行码, 显示名)。v0.1.5 双形态判据（互斥，真机 WS 实锤）：
+
+        - `^[A-Z0-9]{6}$` 且含字母 = 运行码直通（WS 生产会话 configurable.agent_id
+          实测直接给码，如 S376V5；20:14 journal 实锤行号链盲区）→ (输入, "")，
+          显示名缺省空；
+        - 纯数字 = agents 表行号 → 查库翻译；
+        - 其余（default/unknown/短码/小写）不识别 → ("", "")。
+        """
         row = str(row_id or "").strip()
-        if not row.isdigit():  # 行号=纯数字；"default"/"unknown"/运行码原样不参与翻译
+        is_code = bool(_CODE_RE.fullmatch(row)) and not row.isdigit()
+        if not (is_code or row.isdigit()):  # 非行号非运行码
             return "", ""
         now = time.monotonic()
         with self._lock:
@@ -243,17 +267,38 @@ class IdentityResolver:
         try:
             pg_url = (self._env.get("DATABASE_URL") or "").strip()
             if pg_url.startswith("postgres"):
-                code, name = self._from_postgres(pg_url, row)
+                code, name = self._from_postgres(pg_url, row, by_code=is_code)
+            elif is_code:
+                # v0.1.7：直通形态显示名=同机契约必需（非 IO 可省项）——本机 DB
+                # 可读时反查 name；无库/查无（远端形态）维持空名，v0.1.6 行为保留
+                code = row
+                name = self._name_by_code(row)
             else:
                 code, name = self._from_sqlite(row)
         except Exception:
             code = name = ""
+        if is_code:
+            code = row  # 直通位以输入为准（查库失败不毁码）
         with self._lock:
             self._cache[row] = (code, name, now if (code or name) else 0.0)
             self._cache.move_to_end(row)
             while len(self._cache) > _IDENTITY_LRU:
                 self._cache.popitem(last=False)
         return code, name
+
+    def _name_by_code(self, code: str) -> str:
+        """运行码反查显示名（同机 DB 可读时；mode=ro/参数化/异常静默）。"""
+        path = self._resolve_db_path()
+        if not path:
+            return ""
+        import sqlite3
+
+        conn = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT name FROM agents WHERE agent_id = ?", (code,)).fetchone()
+        finally:
+            conn.close()
+        return str(row[0] or "").strip() if row else ""
 
     def _from_sqlite(self, row_id: str) -> tuple[str, str]:
         path = self._resolve_db_path()
@@ -273,17 +318,20 @@ class IdentityResolver:
             return "", ""
         return str(row[0] or "").strip(), str(row[1] or "").strip()
 
-    def _from_postgres(self, url: str, row_id: str) -> tuple[str, str]:
+    def _from_postgres(self, url: str, row_id: str, *, by_code: bool = False) -> tuple[str, str]:
         try:
             import psycopg  # 懒加载：发行环境无 PG 依赖
         except ImportError:
             self._warn_once("psycopg")
             return "", ""
+        sql = ("SELECT '' , name FROM agents WHERE agent_id = %s" if by_code
+               else "SELECT agent_id, name FROM agents WHERE id = %s")
+        param = row_id if by_code else int(row_id)
         try:
             with psycopg.connect(url, connect_timeout=2, autocommit=True,
                                  options="-c default_transaction_read_only=on") as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT agent_id, name FROM agents WHERE id = %s", (int(row_id),))
+                    cur.execute(sql, (param,))
                     row = cur.fetchone()
         except Exception:
             self._warn_once("pg")
@@ -576,7 +624,7 @@ class HindsightClient:
         self._lock = threading.Lock()
         self._degraded = False  # 401/403 后进入无记忆模式
         self._degrade_logged = False
-        self._dn_synced: set[tuple[str, str]] = set()  # display_name 同步去重（bank,name）
+        self._dn_synced: OrderedDict[tuple[str, str], float] = OrderedDict()  # M2: 60s TTL 重发窗（0.1.4 永久集在删库重建下名字哑巴）
         self.pending_retains = 0  # 队列在途计数，供 prefetch_waits_for_retain 消费
 
     @property
@@ -603,13 +651,27 @@ class HindsightClient:
         return isinstance(data, dict) and data.get("bank_id") == bank_id
 
     async def sync_display_name(self, bank_id: str, display_name: str) -> bool:
-        """写成功后同步卡片显示名；同 (bank,name) 进程内去重，失败不记（下轮重试）。"""
+        """写成功后同步 bank 卡片显示名。
+
+        M2（v0.1.5）：去重窗 60s TTL——删库重建（bank 被清后首写）超窗即重发
+        名字；0.1.4 永久去重集在重建场景名字哑巴。失败不记（下轮重试）。
+        """
+        display_name = display_with_prefix(display_name)  # D1 单点规范（镜像/tools/auto 三链汇聚于此）
         key = (bank_id, display_name)
-        if not display_name or key in self._dn_synced:
+        now = time.time()
+        if not display_name:
             return False
+        with self._lock:
+            ts = self._dn_synced.get(key)
+            if ts is not None and now - ts < _DN_SYNC_TTL:
+                return False
         ok = await self.set_bank_display_name(bank_id, display_name)
         if ok:
-            self._dn_synced.add(key)
+            with self._lock:
+                self._dn_synced[key] = now
+                self._dn_synced.move_to_end(key)
+                while len(self._dn_synced) > _DN_SYNC_MAX:
+                    self._dn_synced.popitem(last=False)
         return ok
 
     # ------------------------------------------------------------ 底层
