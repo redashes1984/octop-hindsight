@@ -293,7 +293,7 @@ class IdentityResolver:
             return ""
         import sqlite3
 
-        conn = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True, timeout=2.0)
+        conn = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True, timeout=5.0)  # v0.1.10：网关自库 busy 窗 5s 预算
         try:
             row = conn.execute("SELECT name FROM agents WHERE agent_id = ?", (code,)).fetchone()
         finally:
@@ -307,7 +307,7 @@ class IdentityResolver:
         import sqlite3
 
         uri = f"file:{Path(path).as_posix()}?mode=ro"  # 强制只读：禁 WAL 写、禁 DDL
-        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)  # v0.1.10：busy 窗收敛优先于重试轮
         try:
             row = conn.execute(
                 "SELECT agent_id, name FROM agents WHERE id = ?", (int(row_id),)

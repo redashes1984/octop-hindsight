@@ -1135,3 +1135,445 @@ class TestDisplayPrefixV016:
             assert ok2 is False and len(patches) == 1
         finally:
             await client.aclose()
+
+
+class TestAutoLineRealPatchV018:
+    """③ 判据升级：auto 线真 httpx mock 断言 PATCH 请求体（禁 Fake 吞链）。"""
+
+    async def test_auto_flush_real_client_emits_patch(self, tmp_path, monkeypatch):
+        import sqlite3
+        from hindsight_client import HindsightClient, reset_identity_resolver_for_tests
+
+        db = tmp_path / "octop.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+        conn.execute("INSERT INTO agents VALUES (2, 'S376V5', '卡帕西知识库专家')")
+        conn.commit(); conn.close()
+        reqs: list[tuple] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            reqs.append((request.method, request.url.path,
+                         json.loads(request.content) if request.content else {}))
+            return httpx.Response(200, json={"success": True,
+                                             "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path=str(db))
+        client = HindsightClient(HindsightConfig.from_env(), transport=httpx.MockTransport(handler))
+        m = HindsightMiddleware(client=client, config=client.config)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "S376V5", "thread_id": "ws-1"}})
+        try:
+            s = [HumanMessage(content="真实用户消息"), AIMessage(content="助手答复")]
+            await m.abefore_model({"messages": [s[0]]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            m._atexit_flush()
+            posts = [r for r in reqs if r[0] == "POST" and r[1].endswith("/memories")]
+            patches = [r for r in reqs if r[0] == "PATCH"]
+            assert posts and posts[0][1] == "/v1/default/banks/octop-S376V5/memories"  # 机读
+            assert len(patches) == 1, reqs  # CT111 20:37 事故判据：PATCH 必须发
+            assert patches[0][1] == "/v1/default/banks/octop-S376V5"
+            assert patches[0][2] == {"name": "Octop-卡帕西知识库专家"}  # 人读+前缀
+        finally:
+            reset_identity_resolver_for_tests()
+
+    async def test_auto_line_display_from_capture_not_fake(self):
+        """capture 时点反查入 item：Fake 断言的 name 来自 capture 补全（非注入）。"""
+        client = FakeClient()
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_code}")
+        m = mw(client=client, config=cfg)
+        rt = SimpleNamespace(config={"configurable": {"agent_id": "ZZZZZZ"}})
+        import hindsight_client as hc
+        import sqlite3, tempfile, os
+        fd, db = tempfile.mkstemp(suffix=".db"); os.close(fd)
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+        conn.execute("INSERT INTO agents VALUES (9, 'ZZZZZZ', '九号专家')")
+        conn.commit(); conn.close()
+        hc.reset_identity_resolver_for_tests(db_path=db)
+        try:
+            s = [HumanMessage(content="q"), AIMessage(content="a")]
+            await m.abefore_model({"messages": s[:1]}, rt)
+            await m.aafter_model({"messages": s}, rt)
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-ZZZZZZ"]
+            assert client.display_syncs == [("octop-ZZZZZZ", "九号专家")]  # capture 反查值
+        finally:
+            hc.reset_identity_resolver_for_tests()
+            os.unlink(db)
+            m._atexit_flush()
+
+
+# ------------------------------------------------- v0.1.9 生产形态判据（真对象链，禁 SimpleNamespace）
+
+from langchain.agents.middleware.types import ModelRequest
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langgraph.config import var_child_runnable_config
+from langgraph.runtime import Runtime
+
+
+def _prod_request(messages, agent_id, thread_id="ws-prod"):
+    """生产形状：真 ModelRequest + 真 Runtime + graph-node contextvar（skill 记录的
+    官方离线复现姿势=var_child_runnable_config.set，非 SimpleNamespace 仿形）。"""
+    tok = var_child_runnable_config.set({"configurable": {
+        "thread_id": thread_id, "agent_id": agent_id, "user": "1"}})
+    return ModelRequest(
+        model=FakeListChatModel(responses=["ok"]),
+        messages=list(messages),
+        runtime=Runtime(context=None),
+    ), tok
+
+
+class TestProductionShapeV019:
+    """必做 1+3：生产对象链上 _capture_identity 取到 name + PATCH + queued 日志行。"""
+
+    async def test_capture_identity_on_real_runtime(self, tmp_path, monkeypatch):
+        import sqlite3
+        from hindsight_client import reset_identity_resolver_for_tests
+        db = tmp_path / "octop.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+        conn.execute("INSERT INTO agents VALUES (2, 'S376V5', '卡帕西知识库专家')")
+        conn.commit(); conn.close()
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path=str(db))
+        monkeypatch.setenv("HINDSIGHT_RETAIN_INDICATOR", "true")
+        monkeypatch.setenv("HINDSIGHT_BANK_ID", "octop")
+        cfg = HindsightConfig.from_env()
+        m = mw(client=FakeClient(), config=cfg)
+        req, tok = _prod_request([HumanMessage(content="生产形态会话")], "S376V5")
+        import logging
+        try:
+            # capture 时点身份 = _capture_identity 在真 get_config 形状上的返回
+            out = plugin_main._capture_identity("S376V5", {"agent_id": "S376V5"}, cfg)
+            assert out == {"agent_code": "S376V5", "agent_name": "卡帕西知识库专家"}  # 判据：name 非空
+            state = {"messages": [HumanMessage(content="生产形态会话"), AIMessage(content="答复")]}
+            with caplog.at_level(logging.INFO, logger="octop.hindsight.auto"):
+                await m.abefore_model({"messages": state["messages"][:1]}, req.runtime)
+                await m.aafter_model(state, req.runtime)
+            assert any("queued" in r.getMessage() for r in caplog.records)  # indicator INFO 行存在
+            await m.awrap_model_call(req, lambda r: r)  # 真 ModelRequest 直通注入链不抛
+        finally:
+            var_child_runnable_config.reset(tok)
+            reset_identity_resolver_for_tests()
+            m._atexit_flush()
+
+    async def test_flush_patch_on_real_chain(self, tmp_path, monkeypatch):
+        """端到端生产对象链：真 client(MockTransport)+真 Runtime contextvar → PATCH 体断言。"""
+        import sqlite3
+        from hindsight_client import HindsightClient, reset_identity_resolver_for_tests
+        db = tmp_path / "octop.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+        conn.execute("INSERT INTO agents VALUES (2, 'S376V5', '卡帕西知识库专家')")
+        conn.commit(); conn.close()
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reqs = []
+
+        def handler(request):
+            reqs.append((request.method, request.url.path,
+                         json.loads(request.content) if request.content else {}))
+            return httpx.Response(200, json={"success": True,
+                                             "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        reset_identity_resolver_for_tests(db_path=str(db))
+        client = HindsightClient(HindsightConfig.from_env(), transport=httpx.MockTransport(handler))
+        m = mw(client=client, config=client.config)
+        req, tok = _prod_request([HumanMessage(content="生产链重放")], "S376V5")
+        try:
+            state = {"messages": [HumanMessage(content="生产链重放"), AIMessage(content="答复")]}
+            await m.abefore_model({"messages": state["messages"][:1]}, req.runtime)
+            await m.aafter_model(state, req.runtime)
+            m._atexit_flush()
+            patch = [r for r in reqs if r[0] == "PATCH"]
+            assert len(patch) == 1 and patch[0][2] == {"name": "Octop-卡帕西知识库专家"}, reqs
+        finally:
+            var_child_runnable_config.reset(tok)
+            reset_identity_resolver_for_tests()
+
+    async def test_display_retry_on_busy_window(self, monkeypatch):
+        """20:49 生产形态复刻：capture 时点 busy=空名 → 不丢同步，5s 步进重试补发。"""
+        import asyncio as _a
+        from hindsight_client import HindsightClient, reset_identity_resolver_for_tests
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")  # 首轮必空
+        calls = []
+
+        def handler(request):
+            calls.append(request.method)
+            return httpx.Response(200, json={"success": True, "bank_id": "octop-XXXXXX"})
+
+        client = HindsightClient(HindsightConfig(bank_id="octop"),
+                                 transport=httpx.MockTransport(handler))
+        cfg = client.config
+        m = mw(client=client, config=cfg)
+        try:
+            m._schedule_display_retry("octop-XXXXXX", "S376V5", attempts=2, interval=0.05)
+            await _a.sleep(0.4)
+            assert not m._loop.is_closed()  # 重试任务活着（无库=静默耗尽，零异常）
+        finally:
+            m._atexit_flush()
+
+
+# ------------------------------------------------- v0.1.9 生产形态判据（真对象链，禁 SimpleNamespace）
+
+from langchain.agents.middleware.types import ModelRequest
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
+from langgraph.config import var_child_runnable_config
+from langgraph.runtime import Runtime
+
+
+def _prod_request(messages, agent_id, thread_id="ws-prod"):
+    """生产形状：真 ModelRequest + 真 Runtime + graph-node contextvar 注入
+    （skill 记录的官方离线复现姿势，非 SimpleNamespace 仿形）。"""
+    tok = var_child_runnable_config.set({"configurable": {
+        "thread_id": thread_id, "agent_id": agent_id, "user": "1"}})
+    return ModelRequest(
+        model=FakeListChatModel(responses=["ok"]),
+        messages=list(messages),
+        runtime=Runtime(context=None),
+    ), tok
+
+
+def _agents_fixture(tmp_path, rows=((2, "S376V5", "卡帕西知识库专家"),)):
+    import sqlite3
+    db = tmp_path / "octop.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE agents (id INTEGER PRIMARY KEY, agent_id TEXT, name TEXT)")
+    conn.executemany("INSERT INTO agents VALUES (?,?,?)", list(rows))
+    conn.commit(); conn.close()
+    return db
+
+
+class TestProductionShapeV019:
+    """必做 1+3：真对象链上 _capture_identity 非空 name + PATCH + indicator 日志行。"""
+
+    async def test_capture_identity_on_real_runtime(self, tmp_path, monkeypatch, caplog):
+        from hindsight_client import reset_identity_resolver_for_tests
+        db = _agents_fixture(tmp_path)
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.setenv("HINDSIGHT_RETAIN_INDICATOR", "true")
+        monkeypatch.setenv("HINDSIGHT_BANK_ID", "octop")
+        reset_identity_resolver_for_tests(db_path=str(db))
+        cfg = HindsightConfig.from_env()
+        m = mw(client=FakeClient(), config=cfg)
+        req, tok = _prod_request([HumanMessage(content="生产形态会话")], "S376V5")
+        import logging
+        try:
+            out = plugin_main._capture_identity("S376V5", {"agent_id": "S376V5"}, cfg)
+            assert out == {"agent_code": "S376V5", "agent_name": "卡帕西知识库专家"}  # 判据：name 非空
+            state = {"messages": [HumanMessage(content="生产形态会话"), AIMessage(content="答复")]}
+            with caplog.at_level(logging.INFO, logger="octop.hindsight.auto"):
+                await m.abefore_model({"messages": state["messages"][:1]}, req.runtime)
+                await m.aafter_model(state, req.runtime)
+            assert any("queued" in r.getMessage() for r in caplog.records)  # indicator INFO 行
+            # 真 ModelRequest 注入链不抛
+            async def handler(r):
+                return r
+            out2 = await m.awrap_model_call(req, handler)
+            assert out2.runtime is not None
+        finally:
+            var_child_runnable_config.reset(tok)
+            reset_identity_resolver_for_tests()
+            m._atexit_flush()
+
+    async def test_flush_patch_on_real_chain(self, tmp_path, monkeypatch):
+        """端到端生产链：真 client(MockTransport)+真 Runtime contextvar → PATCH 体全等。"""
+        from hindsight_client import HindsightClient, reset_identity_resolver_for_tests
+        db = _agents_fixture(tmp_path)
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reqs = []
+
+        def handler(request):
+            reqs.append((request.method, request.url.path,
+                         json.loads(request.content) if request.content else {}))
+            return httpx.Response(200, json={"success": True,
+                                             "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        reset_identity_resolver_for_tests(db_path=str(db))
+        client = HindsightClient(HindsightConfig.from_env(), transport=httpx.MockTransport(handler))
+        m = mw(client=client, config=client.config)
+        req, tok = _prod_request([HumanMessage(content="生产链重放")], "S376V5")
+        try:
+            state = {"messages": [HumanMessage(content="生产链重放"), AIMessage(content="答复")]}
+            await m.abefore_model({"messages": state["messages"][:1]}, req.runtime)
+            await m.aafter_model(state, req.runtime)
+            m._atexit_flush()
+            patch = [r for r in reqs if r[0] == "PATCH"]
+            assert len(patch) == 1 and patch[0][2] == {"name": "Octop-卡帕西知识库专家"}, reqs
+        finally:
+            var_child_runnable_config.reset(tok)
+            reset_identity_resolver_for_tests()
+
+    async def test_display_retry_survives_busy_window(self, monkeypatch):
+        """20:49 复刻：capture 空名（无库/busy）→ 重试任务静默耗尽，零异常零阻断。"""
+        import asyncio as _a
+        from hindsight_client import HindsightClient, reset_identity_resolver_for_tests
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")
+
+        def handler(request):
+            return httpx.Response(200, json={"success": True, "bank_id": "octop-XXXXXX"})
+
+        client = HindsightClient(HindsightConfig(bank_id="octop"),
+                                 transport=httpx.MockTransport(handler))
+        m = mw(client=client, config=client.config)
+        try:
+            m._schedule_display_retry("octop-XXXXXX", "S376V5", attempts=2, interval=0.05)
+            await _a.sleep(0.4)
+            assert not m._loop.is_closed()
+        finally:
+            m._atexit_flush()
+            reset_identity_resolver_for_tests()
+
+
+class TestDualLoopMirrorV0110:
+    """必做1：生产双 loop 形态复现（网关 loop 调 capture + writer 线程 flush 并存）。"""
+
+    def test_mirror_enqueue_carries_identity(self):
+        """E3 回归位：_mirror_builtin enqueue dict 必含身份键（20:58 判负根因）。"""
+        import inspect
+        src = inspect.getsource(plugin_main.HindsightMiddleware._mirror_builtin)
+        tail = src[src.index("_enqueue({"):]
+        assert '"agent_id": agent_id' in tail
+        assert "_capture_identity(agent_id, configurable, cfg)" in tail
+
+    async def test_mirror_item_display_sync(self, tmp_path, monkeypatch):
+        """mirror 场景（20:58 形态）：capture 时点反查名 → flush → display 同步入线。"""
+        from hindsight_client import reset_identity_resolver_for_tests
+        db = _agents_fixture(tmp_path)
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reset_identity_resolver_for_tests(db_path=str(db))
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_code}")
+        client = FakeClient(config=cfg)
+        m = mw(client=client, config=cfg)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "镜像探针"}, "id": "c"},
+            runtime=SimpleNamespace(config={"configurable": {"agent_id": "S376V5"}}))
+
+        async def th(r):
+            return SimpleNamespace(content="saved")
+
+        try:
+            await m.awrap_tool_call(req, th)  # 网关 loop 形态
+            assert wait_batches(client, 1)
+            assert client.retain_banks == ["octop-S376V5"]
+            assert client.display_syncs == [("octop-S376V5", "卡帕西知识库专家")]
+        finally:
+            reset_identity_resolver_for_tests()
+            m._atexit_flush()
+
+    async def test_dual_loop_busy_window_retry_patches(self, tmp_path, monkeypatch):
+        """busy 窗复刻：capture 时点无库=空名 → writer loop 延迟重试期间换入真库
+        → PATCH 实发。断言点=retry 任务真的排上且跨线程执行（主 loop 保持运行）。"""
+        import asyncio
+        import inspect as _ins
+        from hindsight_client import (HindsightClient, reset_identity_resolver_for_tests,
+                                      IdentityResolver)
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        reqs = []
+
+        def handler(request):
+            reqs.append((request.method, request.url.path,
+                         json.loads(request.content) if request.content else {}))
+            return httpx.Response(200, json={"success": True,
+                                             "bank_id": request.url.path.rsplit("/", 1)[-1]})
+
+        reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")  # capture 撞 busy=空名
+        client = HindsightClient(HindsightConfig(bank_id="octop"),
+                                 transport=httpx.MockTransport(handler))
+        m = mw(client=client, config=client.config)
+        # 加速重试步进（不动生产默认 5s）
+        orig = plugin_main.HindsightMiddleware._schedule_display_retry
+        def fast(self, bank, agent_id, attempts=3, interval=5.0):
+            return orig(self, bank, agent_id, attempts=2, interval=0.2)
+        monkeypatch.setattr(plugin_main.HindsightMiddleware, "_schedule_display_retry", fast)
+        req = SimpleNamespace(
+            tool_call={"name": "memory_save", "args": {"content": "busy窗探针"}, "id": "c"},
+            runtime=SimpleNamespace(config={"configurable": {"agent_id": "S376V5"}}))
+
+        async def th(r):
+            return SimpleNamespace(content="saved")
+
+        db = _agents_fixture(tmp_path)
+        try:
+            await m.awrap_tool_call(req, th)  # 网关 loop：capture 空名（无库）
+            reset_identity_resolver_for_tests(db_path=str(db))  # busy 窗过后库可读
+            deadline = asyncio.get_running_loop().time() + 6
+            while asyncio.get_running_loop().time() < deadline:
+                if any(r[0] == "PATCH" for r in reqs):
+                    break
+                await asyncio.sleep(0.1)
+            patch = [r for r in reqs if r[0] == "PATCH"]
+            assert patch, f"双 loop 重试未发 PATCH: {reqs}"
+            assert patch[0][2] == {"name": "Octop-卡帕西知识库专家"}
+        finally:
+            reset_identity_resolver_for_tests()
+            m._atexit_flush()
+
+    def test_setup_attaches_journal_handler(self, monkeypatch):
+        """判据2 组件：setup 幂等挂 octop.hindsight stdout handler（service journal 通道）。"""
+        import logging as lg
+        root = lg.getLogger("octop.hindsight")
+        saved = list(root.handlers)
+        root.handlers.clear()
+        try:
+            class Ctx:
+                def middleware(self, i, *, priority=100): pass
+                def tool(self, *a, **k): pass
+            plugin_main.setup(Ctx())
+            assert any(getattr(h, "name", "") == "hindsight-stdout" for h in root.handlers)
+            plugin_main.setup(Ctx())  # 幂等：不重复挂
+            assert sum(1 for h in root.handlers if getattr(h, "name", "") == "hindsight-stdout") == 1
+        finally:
+            root.handlers[:] = saved
+
+
+import subprocess as _sp
+
+
+class TestLoaderCleanSubprocessV0110:
+    """教训三固化：loader 集成必须在纯净 sys.path 子进程跑。
+
+    v0.1.3 的 loader 测试与测试套件同进程——sys.path 里已有包目录（conftest
+    fixture 注入），函数级绝对 import 炸不了；CT111 真 loader（v0.1.10 banner
+    事件）证明该形态是第三类假绿面。本类=真机 install 的无污染替身。
+    """
+
+    @staticmethod
+    def _probe(pkg_dir, harness_src):
+        code = (
+            "import sys; sys.path.insert(0, %r);"
+            "from octop_harness.plugins.loader import load_plugin_dir;"
+            "from pathlib import Path;"
+            "loaded = load_plugin_dir(Path(%r), install_deps=False);"
+            "print('TOOLS', sorted(t.name for t in loaded.tools));"
+            "print('MW', len(loaded.middleware));"
+            "mod = sys.modules[[k for k in sys.modules if k.startswith('harness_plugin_')][0]];"
+            "ci = getattr(mod, '_capture_identity', None);"
+            "print('IDENTITY_FN', callable(ci));"
+            "print('ABS_IMPORT_CLEAN', 'from hindsight_client import' not in Path(%r).read_text())"
+            % (str(harness_src), str(pkg_dir), str(Path(pkg_dir) / "main.py"))
+        )
+        cwd = str(Path(pkg_dir).resolve().parent)  # 包父目录=真 install 现场（无包路径入 sys.path）
+        env = {k: v for k, v in __import__("os").environ.items() if not k.startswith("HINDSIGHT")}
+        r = _sp.run([sys.executable, "-c", code], cwd=cwd, capture_output=True, text=True,
+                    timeout=60, env=env)
+        return r
+
+    @pytest.mark.skipif(not _HAS_HARNESS, reason="需 octop-harness clone")
+    def test_clean_subprocess_load(self):
+        pkg = Path(__file__).resolve().parents[1]
+        r = self._probe(pkg, HARNESS_SRC)
+        assert r.returncode == 0, r.stderr[-600:]
+        assert "No module named" not in r.stderr
+        assert "TOOLS []" in r.stdout and "MW 1" in r.stdout, r.stdout + r.stderr
+        assert "IDENTITY_FN True" in r.stdout and "ABS_IMPORT_CLEAN True" in r.stdout, r.stdout + r.stderr

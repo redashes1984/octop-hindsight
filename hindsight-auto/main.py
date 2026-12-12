@@ -158,6 +158,27 @@ def _classify_session(configurable: dict[str, Any]) -> str:
     return "primary"
 
 
+def _capture_identity(agent_id: str, configurable: dict, cfg: HindsightConfig) -> dict:
+    """capture 时点身份解析（v0.1.8）：configurable 显式位 > cfg(env/表单) 兜底 > translate。
+
+    CT111 20:37 事故判据：显示名不能依赖 flush 线程现场翻译——capture 时点
+    （网关主线程、configurable 在场）完成反查，结果入 item 供 bank/display 双消费。
+    链序纪律：显式身份（configurable/cfg.agent_code、agent_name）在位即不触发
+    查库翻译（v0.1.2 "env 压自动" 语义保持）。
+    """
+    code = str(configurable.get("agent_code") or "") or cfg.agent_code
+    name = str(configurable.get("agent_name") or "") or cfg.agent_name
+    if code and name:
+        return {}
+    t_code, t_name = get_identity_resolver().translate(str(agent_id or ""))  # v0.1.11: 模块级 _hc 绑定（L173 根因）
+    out = {}
+    if not code and t_code:
+        out["agent_code"] = t_code
+    if not name and t_name:
+        out["agent_name"] = t_name
+    return out
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -180,6 +201,7 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         self._sessions_cap = 2048
         self._prefetched: set[str] = set()  # 已后台预取的查询 key（recall_sync=false）
         self._memo: OrderedDict[str, str] = OrderedDict()  # 查询 key → 注入块
+        self._last_agent_id: str = ""  # v0.1.11：reflect 预取链身份位
         self._state_lock = threading.Lock()
         # writer：专用事件循环 + daemon 线程，承载 asyncio 队列与 atexit flush
         self._loop = asyncio.new_event_loop()
@@ -282,6 +304,10 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
             "bank": bank,
             "document_id": f"octop-{agent_id}-mirror",
             "timestamp": _now_iso(),
+            # v0.1.10（CT111 20:58 判负根因）：mirror item 必带身份位——
+            # display 同步与 busy 重试的 agent_id/name 消费面此前只对转写条目成立
+            "agent_id": agent_id,
+            **_capture_identity(agent_id, configurable, cfg),
         }, indicator=f"mirrored built-in memory to bank {bank}")
 
     # ------------------------------------------------------------------
@@ -357,7 +383,8 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         method = cfg.prefetch_method
         if method == "reflect":
             text = await self._client.reflect(
-                cfg.bank_id, query,
+                self._reflect_bank(),
+                query,
                 budget=cfg.reflect_budget or cfg.budget,
                 tags=cfg.reflect_tags or None, tags_match=cfg.reflect_tags_match,
             )
@@ -372,6 +399,12 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
             return "", 0
         results = self._filter_results(results)
         return (self._render_block(results), len(results)) if results else ("", 0)
+
+    def _reflect_bank(self) -> str:
+        """reflect 预取链读库（v0.1.11）：最近 configurable 身份，缺省全局。"""
+        cfg = self._config
+        return cfg.resolve_bank(str(self._last_agent_id or ""),
+                                agent_name=cfg.agent_name, agent_code=cfg.agent_code)
 
     async def _inject_recall(self, request: "ModelRequest", *, runtime: Any) -> "ModelRequest":
         cfg = self._config
@@ -389,6 +422,7 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         query = self._build_query(_message_text(messages[idx]))
         if not query:
             return request
+        self._last_agent_id = str(configurable.get("agent_id") or "")
         key = hashlib.sha256(query.encode("utf-8")).hexdigest()
         with self._state_lock:
             suffix = self._memo.get(key)
@@ -490,11 +524,11 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
                 "tags": list(cfg.retain_tags),
                 "document_id": f"octop-{agent_id}-{thread_id}",
                 "timestamp": _now_iso(),
-                # v0.1.2 身份随队：code/name 优先取 configurable（前向兼容键名，
-                # b12 未注入则空），空值由 cfg 环境级兜底（resolve 调用点）
+                # v0.1.2 身份随队 + v0.1.8 capture 时点反查补全（发3 真机判据）
                 "agent_id": agent_id,
                 "agent_name": str(configurable.get("agent_name") or ""),
                 "agent_code": str(configurable.get("agent_code") or ""),
+                **_capture_identity(agent_id, configurable, cfg),
             }
             if cfg.retain_strategy:
                 item["strategy"] = cfg.retain_strategy
@@ -586,25 +620,56 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
 
     def _display_for(self, item: dict[str, Any]) -> str:
         """卡片显示名（真名优先；v0.1.3 行号自动翻译兜底，运行码不上卡片）。"""
-        display = str(item.get("agent_name") or self._config.agent_name or "")
-        if not display:
-            display = self._translate_identity(item)[1]
-        return display
+        # v0.1.8：item.agent_name 已含 capture 时点反查值；flush 侧零翻译依赖
+        return str(item.get("agent_name") or self._config.agent_name or "")
 
     def _translate_identity(self, item: dict[str, Any]) -> tuple[str, str]:
         """行号→(code,name) 自动翻译（resolver 单例，失败=空元组）。"""
-        from hindsight_client import get_identity_resolver
-
         return get_identity_resolver().translate(str(item.get("agent_id") or ""))
 
     async def _sync_display_names(self, banks: list[str], items: list[dict[str, Any]]) -> None:
-        """写成功后同步 bank 卡片显示名（失败仅 WARN，不阻断）。"""
+        """写成功后同步 bank 卡片显示名（失败仅 WARN，不阻断）。
+
+        v0.1.9（CT111 20:49 生产形态取证）：capture/flush 时点显示名为空多为
+        网关自库 WAL 写锁竞态（busy），非永久缺失——空名时投递延迟重试任务
+        （5s x3 次，writer loop 内），每次重试重新 translate（resolver 负缓存
+        ts=0 即重查语义在位）。
+        """
         display = next((self._display_for(i) for i in items if self._display_for(i)), "")
+        agent_id = next((str(i.get("agent_id") or "") for i in items if i.get("agent_id")), "")
         for bank in banks:
             try:
-                await self._client.sync_display_name(bank, display)
+                if display:
+                    await self._client.sync_display_name(bank, display)
+                elif agent_id:
+                    self._schedule_display_retry(bank, agent_id)
             except Exception:  # pragma: no cover
                 pass
+
+    def _schedule_display_retry(self, bank: str, agent_id: str, attempts: int = 3,
+                                interval: float = 5.0) -> None:
+        """延迟重试显示名同步（writer loop 任务，5s 步进，全静默）。"""
+
+        async def _retry() -> None:
+            for i in range(attempts):
+                await asyncio.sleep(interval)
+                name = get_identity_resolver().translate(agent_id)[1]
+                if not name:
+                    continue
+                try:
+                    if await self._client.sync_display_name(bank, name):
+                        logger.info("hindsight-auto: display_name synced on retry %d (bank=%s)", i + 1, bank)
+                        return
+                except Exception:
+                    return
+
+        try:
+            if not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(
+                    lambda: self._loop.create_task(_retry()) if self._queue is not None else None
+                )
+        except Exception:  # pragma: no cover
+            pass
 
     def _submit_sync(self, item: dict[str, Any]) -> Any:
         """retain_async=false：投递协程到 writer loop 并返回 concurrent Future。"""
@@ -708,6 +773,25 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
             logger.warning("hindsight-auto: atexit flush timed out after 5s, memories may be lost")
 
 
+def _attach_journal_handler() -> None:
+    """观测面根治（v0.1.10 判据2）：octop.service 宿主未给 octop.* 树配 handler，
+    INFO 在 root 无 handler 环境被丢弃（19:02/20:58 WARNING 可见=lastResort 兜底）。
+    插件自持 stdout handler 挂 `octop.hindsight` 传播根，幂等（已有 handler 不重复挂）。
+    """
+    root = logging.getLogger("octop.hindsight")
+    if not any(getattr(h, "name", "") == "hindsight-stdout" for h in root.handlers):
+        import sys
+        h = logging.StreamHandler(sys.stdout)
+        h.name = "hindsight-stdout"
+        h.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+        root.addHandler(h)
+        root.setLevel(logging.INFO)
+
+
 def setup(ctx: "PluginContext") -> None:
     """注册自动记忆中间件（kind: hook 入口，priority=60 见 SPEC §1）。"""
+    _attach_journal_handler()
+    cfg = HindsightConfig.from_env()
+    logger.info("hindsight-auto loaded v0.1.11: indicators recall=%s retain=%s",
+                cfg.recall_indicator, cfg.retain_indicator)
     ctx.middleware(HindsightMiddleware(), priority=60)

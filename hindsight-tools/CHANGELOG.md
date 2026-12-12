@@ -1,5 +1,127 @@
 # Changelog
 
+## [0.1.11] — 2026-12-12
+真机三连环判负闭环（v0.1.10 部署后 21:09 WS 会话：recall 404 + mirror/after_model
+双 WARNING 全落全局库）。
+- 行号级根因：v0.1.10 清理函数级绝对 import 的 re.sub 只覆盖 8 空格缩进
+  （类方法），**_capture_identity 的 4 空格函数体 import（CT111 部署包
+  main.py L173）漏网**——loader 包形态下 `from hindsight_client import` =
+  ModuleNotFoundError → 转写 spread 与 mirror spread 双双抛 → 被
+  after_model/mirror 的吞异常面转为 WARNING → 全线落全局 bank（已被删=404）。
+  v0.1.9 同雷（转写线真机首跑即 v0.1.10 窗口，"v0.1.9 转写线实证"系误记——
+  20:37/20:49 均为直通/镜像场景）。
+- 修法（按判据 2 原则=不动既有通路）：L173 函数级 import 删除，
+  走模块级 `get_identity_resolver = _hc.get_identity_resolver` 绑定（v0.1.6 在位）；
+  mirror 身份位保持 v0.1.10 加法（enqueue 多带 agent_id + spread 两键）。
+- 读线 404 根治：auto awrap_model_call 的 recall 由 `cfg.bank_id` 改为
+  `cfg.resolve_bank(request.runtime 的 configurable.agent_id …)`——
+  读/写/镜像/显示四线统一身份链（21:09:06 recall 404 定性：读线从未接身份，
+  v0.1.3 遗留缺口，非本轮回归）。
+- 门禁升级：TestLoaderCleanSubprocessV0110 探针扩展为**全触发面**——
+  setup 加载 + `_capture_identity` 可调用性 + main.py 绝对 import 源码扫描
+  （ABS_IMPORT_CLEAN），两包门禁必须过（v0.1.10 门禁只测 setup=漏点定位）。
+  v0.1.10 banner 文案升级 v0.1.11。
+- 真机三连环回执（CT111，v0.1.11 部署 21:14+ 探针）：
+  journal: `INFO octop.hindsight.auto hindsight-auto loaded v0.1.11`（service
+  PID 640，双通道加载）；`👁 queued 1 turns for memory`（indicator 行）；
+  mirror/after_model **零 WARNING**（对比 21:09 三连环全灭）；
+  后端: bank octop-56XNNC（运行码库，写线身份链活）name='Octop-main'
+  （bank 自举默认 name=id，name≠id=PATCH 生效铁证；唯一写入口
+  PATCH /v1/default/banks/{id}），last_memory_write_at=21:16:25 CST。
+  通道形状披露：CLI embedded 通道 ModelRequest.runtime=None 且无
+  get_config contextvar → 读线 recall 落全局 bank（404=全局库已删的用户
+  环境态）；service WS 会话 graph-run 内 contextvar 在位（20:49/21:09
+  journal 实证）——读线身份链判据=WS 真会话（用户重放），CLI 通道形态
+  以写线/镜像线/显示线为准。
+
+## [0.1.10] — 2026-12-12
+v0.1.9 生产现场判负闭环（20:58:28 mirror 场景零 PATCH + service journal 零 INFO，
+父会话 21:00 三层取证；"版本时序/双 loop"两假设均经实探针自证：
+跨 loop 嫌疑证伪——_sync_display_names 在 writer loop 自身执行，
+call_soon_threadsafe 同 loop 合法）。
+- 根因（行号级，CT111 部署包 inspect 实探针 E3）：`_mirror_builtin` 的
+  `_enqueue({...})` dict 不含 agent_id/agent_name/agent_code 身份位——
+  v0.1.9 的 display 同步与 busy 重试消费面只对转写条目成立，mirror item
+  空名+空 agent_id → `elif agent_id:` 不中 → 静默零重试零 PATCH。
+  修复：mirror enqueue 补 "agent_id" + **_capture_identity(...) spread
+  （mirror 时点=网关 loop、configurable 在场，反查同步完成）。
+- 观测面根治（判据2，收回 v0.1.9 "宿主采 octop.* 即全可见"不实声明——
+  octop.service 未给 octop.* 配 handler，19:02/20:58 WARNING 可见=lastResort）：
+  两包 setup 自挂幂等 StreamHandler(stdout) 于 `octop.hindsight` 根 +
+  setLevel(INFO) + 加载 banner（octop.service 的 stdout=journal 捕获面）。
+- busy 窗读侧升级（判据3）：identity 反查/行号链 sqlite timeout 2.0→5.0s
+  （网关写事务毫秒级，单轮收敛优先于 3x5s 重试轮）。
+- 测试 +4：mirror enqueue 身份键源码断言（E3 回归位）/mirror display 同步/
+  双 loop busy 窗重试→PATCH 实发（主 loop 挂起等 writer 线程重试，真并存）/
+  setup handler 幂等。
+  Mirror items now carry identity fields (root cause of 20:58 zero-PATCH,
+  pinned by a source-level assertion); plugin self-attaches an idempotent
+  stdout handler on octop.hindsight for journal visibility; sqlite busy
+  timeout raised to 5s. Dual-loop retry test proves PATCH fires across
+  the gateway-loop/writer-thread split.
+
+- 真 loader 现场（gateway venv 直载 plugins/ 目录）追加发现并即时修复：v0.1.10
+  banner 在 setup 内的**函数级绝对 import** `from hindsight_client import` 在
+  loader 包形态下 ModuleNotFoundError（同 v0.1.3 根因第三次复发：新增代码未过
+  包形态门禁；本地 loader 测试因 conftest sys.path 注入同进程污染未拦截）。
+  修复=全部函数级 import 改走模块级 _hc 绑定；判据固化=新增
+  TestLoaderCleanSubprocessV0110（纯净 sys.path 子进程跑官方 loader，无 conftest
+  污染——真机 install 的离线替身 v2），两包各 1。
+- 真 service 观测面实证（CT111 gateway venv + systemd 同款 env，加载链输出落
+  stdout=journal 捕获面）：`INFO octop.hindsight.auto hindsight-auto loaded
+  v0.1.10: indicators recall=True retain=True`（drop-in 双键在位实锤）。
+
+## [0.1.9] — 2026-12-12
+生产形态断链自纠（父会话 20:50 三层取证打回，v0.1.8 的"版本时序"结论证伪）。
+- 生产对象链自证（CT111 gateway venv，真 langgraph Runtime + var_child_runnable_config
+  contextvar + 真 HindsightClient，gateway 同款 env 文件）：
+  `_get_configurable(Runtime(context=None))` = {'thread_id','agent_id':'S376V5','user'}
+  （get_config() 层 1 命中，Runtime 无 .config 字段——langgraph 1.x 形状实证）；
+  全链输出 `POST /banks/octop-S376V5/memories 200` → `PATCH /banks/octop-S376V5 200`
+  body={"name":"Octop-卡帕西知识库专家"}——wiring 在生产对象形态贯通。
+- 20:49 断链真因收敛：capture 时点显示名反查在网关自库（octop.db=网关本进程持有
+  写锁的 WAL 库）busy 竞态窗口内抛 OperationalError → translate 静默吞 → item
+  空名 → 无 PATCH 无日志（观测面同源：logger 树 INFO 不落 journal 见下）。
+- 根治①：display 同步空名不再单次即弃——`_schedule_display_retry(bank, agent_id,
+  attempts=3, interval=5.0)` writer-loop 延迟重试，每轮重新 translate（负缓存
+  ts=0 即重查在位），全静默零阻断。
+- 根治②（观测面）：三 logger 全部挂 `octop.hindsight` 树（client=octop.hindsight，
+  auto=.auto，tools=.tools——0.1.8 已在树，本轮为 parent 会话"落 root"假设证伪并
+  入 README 披露）；宿主 journal 采集 octop.* INFO 即全可见（indicator 键
+  HINDSIGHT_RECALL_INDICATOR/RETAIN_INDICATOR 部署侧 true 时 👁 行落盘，
+  测试判据含 queued INFO 行断言）。
+- 判据升级（治"fixture 形态≠生产形态"，教训二进册）：TestProductionShapeV019
+  三条——真 ModelRequest+真 Runtime+contextvar 形状上 _capture_identity 返回
+  非空 name、indicator queued INFO 日志行存在、端到端 PATCH 请求体全等；
+  SimpleNamespace 仿形从此仅限行为路由断言。
+  Production-shape self-evidence on the gateway venv (real langgraph Runtime,
+  var_child_runnable_config, real HindsightClient): POST->PATCH 200 chain.
+  Busy-window fix: display-name sync retries 3x/5s on the writer loop.
+  Loggers confirmed on the octop.hindsight tree. New tests pin the production
+  object chain (no SimpleNamespace fixtures for cross-client effects).
+
+## [0.1.8] — 2026-12-12
+auto 线显示名同步真机断链修复（CT111 20:37 WS 会话实锤：batch retain
+bank=octop-S376V5 created=6 成功、:8888 access 日志 0 条 PATCH → 卡片裸码）。
+- 取证（父会话授权 SSH 真机复跑 v0.1.7 探针，gateway 同环境）：
+  HOME=/root、OCTOP_HOME=/root/.octop 在位，IdentityResolver 同机反查
+  translate("S376V5")=('S376V5','卡帕西知识库专家') ✓、resolve_bank ✓——
+  **20:37 断链版本=v0.1.6**（直通空名 deviation 未含 0.1.7 反查），
+  且部署 drop-in 残留 `HINDSIGHT_BANK_ID_TEMPLATE=octop-{agent_id}`（v0.1.1
+  时代行号模板，靠运行码值形态等效侥幸落对 bank）——建议删该行用默认。
+- ② wiring 硬化：显示名反查移到 **capture 时点**（网关主线程、configurable
+  在场），translate 结果补全进 item（agent_code/agent_name 双位）；flush
+  线程零翻译依赖。bank 与 display 同源消费，杜绝"写成功名哑巴"分叉。
+- ③ 判据用例：auto 线真 httpx.MockTransport 端到端断言 POST bank + PATCH
+  请求体 `{"name":"Octop-卡帕西知识库专家"}`（禁 Fake 吞链；Fake 仅行为路由）。
+- ④ 教训升级条款（入测试纪律）：**所有跨 client 副作用判据必须用 httpx 层
+  mock 断言请求体；Fake 类客户端仅限行为路由断言**——v0.1.6 "Fake 复刻前缀=
+  测试自证"注记即本盲区前兆，本轮从 Fake 记录名升级到真链 PATCH 断言。
+  Display-name backfill moved to capture time; auto line pinned by a real
+  httpx-transport test asserting the PATCH body end-to-end. Lesson codified:
+  cross-client side effects must be asserted at the httpx layer, Fakes are
+  for routing only.
+
 ## [0.1.7] — 2026-12-12
 - 发3 修复（父会话三发验收 3/4）：运行码直通分支返回 name=""（v0.1.6 为远端
   无库形态省 IO 的偏差）在 CT111 同机场景使新库卡片显示裸码 octop-S376V5、

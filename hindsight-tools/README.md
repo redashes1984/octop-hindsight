@@ -117,6 +117,15 @@ export HINDSIGHT_BANK_ID="octop"
 | PAGE_TOOLS | `true` | 注册 pages 工具 | `false` |
 | PAGE_CREATE_TOOL | `false` | 注册建页工具 | `true` |
 
+## 观测面（v0.1.9）
+
+日志挂 `octop.hindsight` 层级（client=`octop.hindsight`，auto=`octop.hindsight.auto`，
+tools=`octop.hindsight.tools`）；v0.1.10 起 setup 自挂幂等 StreamHandler(stdout)+INFO——
+octop.service 的 stdout 即 journal 捕获面（宿主未配 octop.* handler 的实证修正），
+加载时输出一行 banner 可作通道验收；
+`HINDSIGHT_RECALL_INDICATOR/RETAIN_INDICATOR=true` 时 👁 计数行随注入/落库发出。
+display_name 同步带 5s x3 延迟重试（网关自库 WAL busy 竞态窗口容错，v0.1.9）。
+
 ## 零配置身份（v0.1.3）
 
 插件自动识别当前专家：运行时给的是 agents 表**行号**（configurable.agent_id /
@@ -127,7 +136,9 @@ sqlite URI `mode=ro` 强制（禁写禁 DDL，timeout 2s，单条 SELECT，LRU-6
 零凭据出网、任何失败静默回退全局 bank。行号本身**永不**用作 bank 名。
 翻译优先级：表单 agent_code/agent_name > HINDSIGHT_AGENT_CODE/NAME > 自动识别。
 自动识别双形态（v0.1.5 互斥判据）：`^[A-Z0-9]{6}$` 含字母=运行码直通（v0.1.7：本机 DB 可读时反查显示名，远端维持空名）；纯数字=行号查库。
-display_name 同步为 60s TTL 重发窗（删库重建后名字自动恢复，v0.1.5）。
+display_name 同步为 60s TTL 重发窗（删库重建后名字自动恢复，v0.1.5）+ busy 空名 5s x3 延迟重试（v0.1.10）。
+通道形状注记（v0.1.11）：身份链（读/写/镜像/显示四线）依赖 graph-run 的 configurable 上下文——
+service WS/dashboard 会话完整成立；CLI embedded 通道无 contextvar 时读线回落全局 bank（写线不受影响）。
 
 ## 故障降级行为
 

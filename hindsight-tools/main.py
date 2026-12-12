@@ -394,7 +394,18 @@ _STATS_TOOLS: list[tuple[str, Any, str]] = [
 
 def setup(ctx: "PluginContext") -> None:
     """注册工具面（kind: tool 入口）。门控：memory_mode / page_tools / page_create_tool。"""
+    _ = get_identity_resolver  # v0.1.10 修复：必须走模块级 _hc 绑定（函数级绝对 import 在官方 loader 包形态下炸）
+    root = logging.getLogger("octop.hindsight")
+    if not any(getattr(h, "name", "") == "hindsight-stdout" for h in root.handlers):
+        import sys as _sys
+        h = logging.StreamHandler(_sys.stdout)
+        h.name = "hindsight-stdout"
+        h.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+        root.addHandler(h)
+        root.setLevel(logging.INFO)
     cfg = HindsightConfig.from_env()
+    logger.info("hindsight-tools loaded v0.1.11: memory_mode=%s page_tools=%s",
+                cfg.memory_mode, cfg.page_tools)
     if cfg.memory_mode == "context":
         # context 态 = 仅自动注入、无显式工具（hindsight-auto 负责注入）
         logger.info("hindsight-tools: memory_mode=context, registering no tools")

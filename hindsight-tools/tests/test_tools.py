@@ -860,3 +860,45 @@ class TestCodeNameBackfillV017:
             assert bodies == [{"name": "Octop-卡帕西知识库专家"}]  # 反查名+前缀
         finally:
             reset_identity_resolver_for_tests()
+
+
+import subprocess as _sp
+
+
+class TestLoaderCleanSubprocessV0110:
+    """教训三固化：loader 集成必须在纯净 sys.path 子进程跑。
+
+    v0.1.3 的 loader 测试与测试套件同进程——sys.path 里已有包目录（conftest
+    fixture 注入），函数级绝对 import 炸不了；CT111 真 loader（v0.1.10 banner
+    事件）证明该形态是第三类假绿面。本类=真机 install 的无污染替身。
+    """
+
+    @staticmethod
+    def _probe(pkg_dir, harness_src):
+        code = (
+            "import sys; sys.path.insert(0, %r);"
+            "from octop_harness.plugins.loader import load_plugin_dir;"
+            "from pathlib import Path;"
+            "loaded = load_plugin_dir(Path(%r), install_deps=False);"
+            "print('TOOLS', sorted(t.name for t in loaded.tools));"
+            "print('MW', len(loaded.middleware));"
+            "mod = sys.modules[[k for k in sys.modules if k.startswith('harness_plugin_')][0]];"
+            "ci = getattr(mod, '_capture_identity', None);"
+            "print('IDENTITY_FN', callable(ci));"
+            "print('ABS_IMPORT_CLEAN', 'from hindsight_client import' not in Path(%r).read_text())"
+            % (str(harness_src), str(pkg_dir), str(Path(pkg_dir) / "main.py"))
+        )
+        cwd = str(Path(pkg_dir).resolve().parent)  # 包父目录=真 install 现场（无包路径入 sys.path）
+        env = {k: v for k, v in __import__("os").environ.items() if not k.startswith("HINDSIGHT")}
+        r = _sp.run([sys.executable, "-c", code], cwd=cwd, capture_output=True, text=True,
+                    timeout=60, env=env)
+        return r
+
+    @pytest.mark.skipif(not _HAS_HARNESS, reason="需 octop-harness clone")
+    def test_clean_subprocess_load(self):
+        pkg = Path(__file__).resolve().parents[1]
+        r = self._probe(pkg, HARNESS_SRC)
+        assert r.returncode == 0, r.stderr[-600:]
+        assert "No module named" not in r.stderr
+        assert "TOOLS" in r.stdout, r.stdout + r.stderr
+        assert "ABS_IMPORT_CLEAN True" in r.stdout, r.stdout + r.stderr
