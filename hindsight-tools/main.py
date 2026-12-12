@@ -38,6 +38,7 @@ HindsightConfig = _hc.HindsightConfig
 get_client = _hc.get_client
 get_identity_resolver = _hc.get_identity_resolver
 parse_tags = _hc.parse_tags
+PLUGIN_VERSION = _hc.PLUGIN_VERSION
 
 if TYPE_CHECKING:
     from octop_harness.plugins import PluginContext
@@ -93,6 +94,18 @@ def _config_for(tool_name: str) -> HindsightConfig:
 
 def _json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _degraded_payload(client: Any, bank_key: str = "banks") -> dict[str, Any]:
+    """v0.1.13 判据3：degraded 返回体附熔断元数据。"""
+    meta = getattr(client, "circuit_meta", None)
+    payload: dict[str, Any] = {"ok": False, "error": "memory backend unavailable"}
+    if callable(meta):
+        m = meta()
+        if m:
+            payload["error"] = "memory backend unavailable (circuit open)" if m.get("state") in ("open", "half_open", "auth") else payload["error"]
+            payload["circuit"] = m
+    return payload
 
 
 # ------------------------------------------------------------------ 记忆读写
@@ -151,7 +164,7 @@ async def memory_retain(
         for bank in ok_banks:
             await client.sync_display_name(bank, display)  # v0.1.2 卡片可读名（失败静默）
         return _json({"ok": True, "banks": ok_banks, "stored": True})
-    return _json({"ok": False, "error": "memory backend unavailable (degraded)", "banks": banks})
+    return _json({**_degraded_payload(client), "banks": banks})
 
 
 async def memory_recall(query: str, limit: int = 10, tags: list[str] | None = None, budget: str | None = None) -> str:
@@ -201,7 +214,7 @@ async def memory_recall(query: str, limit: int = 10, tags: list[str] | None = No
                 seen.add(text)
                 results.append(r)
     if not any_ok:
-        return _json({"ok": False, "error": "memory backend unavailable (degraded)", "results": []})
+        return _json({**_degraded_payload(client), "results": []})
     # 客户端排除标签：带任一排除标签的记忆从结果剔除（留库不删）
     if cfg.recall_exclude_tags:
         results = [r for r in results if not set(r.get("tags") or []) & set(cfg.recall_exclude_tags)]
@@ -339,7 +352,7 @@ async def memory_bank_stats() -> str:
     client = get_client(_raw_config("memory_bank_stats"))
     data = await client.stats(cfg.resolve_bank(_current_agent_id(), _raw_config("memory_bank_stats").get("bank_id"), agent_name=_current_agent_name() or cfg.agent_name, agent_code=_current_agent_code() or cfg.agent_code))
     if data is None:
-        return _json({"ok": False, "error": "memory backend unavailable"})
+        return _json(_degraded_payload(client))
     keep = ("bank_id", "total_nodes", "total_links", "total_documents", "nodes_by_fact_type",
             "pending_operations", "failed_operations", "last_memory_write_at", "total_observations")
     return _json({"ok": True, "stats": {k: data.get(k) for k in keep if k in data}})
@@ -404,8 +417,8 @@ def setup(ctx: "PluginContext") -> None:
         root.addHandler(h)
         root.setLevel(logging.INFO)
     cfg = HindsightConfig.from_env()
-    logger.info("hindsight-tools loaded v0.1.12: memory_mode=%s page_tools=%s",
-                cfg.memory_mode, cfg.page_tools)
+    logger.info("hindsight-tools loaded %s: memory_mode=%s page_tools=%s",
+                PLUGIN_VERSION, cfg.memory_mode, cfg.page_tools)
     if cfg.memory_mode == "context":
         # context 态 = 仅自动注入、无显式工具（hindsight-auto 负责注入）
         logger.info("hindsight-tools: memory_mode=context, registering no tools")

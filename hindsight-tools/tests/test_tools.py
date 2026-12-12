@@ -902,3 +902,90 @@ class TestLoaderCleanSubprocessV0110:
         assert "No module named" not in r.stderr
         assert "TOOLS" in r.stdout, r.stdout + r.stderr
         assert "ABS_IMPORT_CLEAN True" in r.stdout, r.stdout + r.stderr
+
+
+# ---------------------------------------------------------- v0.1.13 熔断状态机
+
+from hindsight_client import HindsightClient as _HC, HindsightConfig as _CFG
+
+
+def _mc_client(responses, hits):
+    def handler(request):
+        hits.append(request.url.path)
+        if responses:
+            return responses.pop(0)
+        return httpx.Response(200, json={"success": True, "bank_id": "octop-x"})
+    return _HC(_CFG.from_env(), transport=httpx.MockTransport(handler))
+
+
+class TestCircuitV0113:
+    """00:22 ACP 实锤：404 业务态不得进健康熔断；open 有半开恢复；degraded 带元数据。"""
+
+    async def test_404_burst_does_not_open(self):
+        hits = []
+        client = _mc_client([httpx.Response(404, json={"detail": "Bank 'octop' not found"})] * 5, hits)
+        for _ in range(5):
+            assert await client.stats("octop") is None
+        assert client.circuit_meta() is None  # 404 连击零熔断
+        assert len(hits) == 5  # 每次都真发了请求（业务降级不短路）
+
+    async def test_5xx_opens_circuit_fastfail(self):
+        import time
+        hits = []
+        client = _mc_client([httpx.Response(502, text="bad gateway"),
+                             httpx.Response(503, text="down")], hits)
+        await client.stats("b")
+        await client.stats("b")
+        meta = client.circuit_meta()
+        assert meta and meta["state"] == "open"
+        assert isinstance(meta["opened_at"], float) and meta["retry_after_seconds"] > 0
+        n = len(hits)
+        await client.stats("b")  # 熔断窗内快速失败，不发请求
+        assert len(hits) == n
+
+    async def test_half_open_probe_closes(self):
+        import time
+        hits = []
+        responses = [httpx.Response(502, text="x"), httpx.Response(200, json={"bank_id": "b"})]
+        client = _mc_client(responses, hits)
+        await client.stats("b")  # 502 → open
+        assert client.circuit_meta()["state"] == "open"
+        client._health_last_fail = time.time() - 31  # 进半开窗（30s+）
+        assert client.circuit_meta()["state"] == "half_open"
+        assert await client.stats("b") is not None  # 探测放行 → 200
+        assert client.circuit_meta() is None  # close
+
+    async def test_401_auth_latch_skips_probe(self):
+        hits = []
+        client = _mc_client([httpx.Response(401, json={})], hits)
+        assert await client.stats("b") is None
+        meta = client.circuit_meta()
+        assert meta == {"state": "auth", "detail": "credential rejected; restart process to re-probe"}
+        n = len(hits)
+        await client.stats("b")
+        assert len(hits) == n  # auth 闩锁：零请求零探测
+
+    async def test_429_retries_not_health_open(self):
+        import hindsight_client as hmc
+        hits = []
+        client = _mc_client([httpx.Response(429, json={}), httpx.Response(429, json={}),
+                             httpx.Response(200, json={"bank_id": "b", "success": True})], hits)
+        old = hmc.REFLECT_429_BACKOFF
+        hmc.REFLECT_429_BACKOFF = (0.01, 0.01)
+        try:
+            data = await client.stats("b")  # stats 无 backoff：429=业务失败 None（非熔断）
+        finally:
+            hmc.REFLECT_429_BACKOFF = old
+        assert data is None
+        assert client.circuit_meta() is None and len(hits) == 1
+    async def test_degraded_payload_carries_meta(self, wired, monkeypatch):
+        _, _, responses = wired
+        responses.append(httpx.Response(503, text="down"))
+        out = json.loads(await plugin_main.memory_bank_stats())
+        assert out["ok"] is False
+        assert out["circuit"]["state"] == "open"
+        assert "retry_after_seconds" in out["circuit"]
+
+    def test_plugin_version_constant(self):
+        from hindsight_client import PLUGIN_VERSION
+        assert PLUGIN_VERSION == "0.1.13"

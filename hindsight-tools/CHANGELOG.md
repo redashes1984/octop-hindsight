@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.1.13] — 2026-12-13
+熔断面收官单（00:22 ACP 卡帕西会话双测：memory_bank_stats 连测均 "memory backend
+unavailable"，后端 :8888 实测健康 = 21:28 全局 404 连击后熔断器持续 open 未恢复）。
+- 判据 1 熔断判据收窄：仅传输故障（连接失败/超时/死 loop）与 5xx 计入 open；
+  404（含 Bank not found）与业务 4xx 走静默降级不计熔断（SPEC §6 语义：
+  bank 不存在是业务态，非服务不可用）；429 按 backoff 语义不判健康。
+- 判据 2 恢复策略：auth 闩锁（401/403）保持会话级（SPEC §3 明文）；健康熔断
+  open 后闭合窗 30s → 半开探测节流每 15s 一发 → 60s 全窗自动转半开；任何到达
+  后端的合法响应（含业务 4xx）= 服务活着 → close（journal 记 calls_while_open）。
+- 判据 3 可观测：工具返回体 degraded 时附 circuit 元数据
+  {state: open|half_open|auth, opened_at, retry_after_seconds}；banner 版本串
+  改用 PLUGIN_VERSION 单点常量（v0.1.12 banner 文案漂移根因）；
+  👁 indicator 行 bank= 显示 resolve 后真值（非 cfg.bank_id 硬编码）。
+- 判据纪律第四式入册：修复路径必须引用自家取证结论 + patch 必须带命中断言
+  （本轮 3 处 silent no-op replace 当场抓获 2 处：banner 目标串 v0.1.11 形态、
+  429 测试体缩进——均系 replace 目标与文件实况不符且无 assert 所致；
+  test_banner_uses_plugin_version 即此纪律的可执行化）。
+- 测试 +9（tools 7 / auto 2）：404 连击不 open（5 发全透传）、5xx open+快速失败
+  （熔断窗零请求）、半开探测 close、auth 闩锁零探测、429 不判健康、
+  degraded 返回体元数据、PLUGIN_VERSION 常量、indicator bank 真值、
+  banner 动态版本源码门禁。
+- Banner 版本串单点化：main.py 不再出现任何字面量版本号（防文案漂移复发）。
+- Circuit breaker narrowed (404 = business, not health); half-open probe
+  recovery (30s+15s throttle); degraded tool payloads carry circuit metadata.
+
 ## [0.1.12] — 2026-12-12
 读线身份链接通（本系列最后一单，21:20:26/36 真 WS 会话 recall 404 octop 判据驱动）。
 - 根因（CTXPROBE 真形取证，CLI/同 graph-run 形状）：v0.1.11 "读线接身份链"的

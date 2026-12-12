@@ -245,3 +245,5 @@ conversation content there, so self-host or set `AUTO_RETAIN=false` for
 sensitive environments. No telemetry, no credentials in the package.
 
 Run `pytest` inside the package for the 45-test offline suite (incl. official-loader integration).
+
+熔断恢复注记（v0.1.13）：后端瞬时故障（5xx/连接类）触发熔断后，插件自动半开探测恢复（60s 全窗+15s 节流），无需重启进程；401/403 凭据拒止类保持会话级闩锁（重启恢复）；404 bank 不存在=业务态不计熔断。

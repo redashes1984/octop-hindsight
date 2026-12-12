@@ -66,6 +66,7 @@ HindsightConfig = _hc.HindsightConfig
 get_client = _hc.get_client
 get_identity_resolver = _hc.get_identity_resolver
 strip_query_lines = _hc.strip_query_lines
+PLUGIN_VERSION = _hc.PLUGIN_VERSION
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest, ToolCallRequest
@@ -445,7 +446,9 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
                     self._memo.popitem(last=False)
             # §4.6 指示器：注入时 INFO 一行 👁 计数
             if suffix and cfg.recall_indicator:
-                logger.info("👁 recalled %d memories (bank=%s)", count, cfg.bank_id)
+                logger.info("👁 recalled %d memories (bank=%s)", count,
+                            cfg.resolve_bank(self._last_agent_id, agent_name=cfg.agent_name,
+                                             agent_code=cfg.agent_code))
         if not suffix:
             return request
         return self._append_block(request, messages, suffix)
@@ -797,6 +800,6 @@ def setup(ctx: "PluginContext") -> None:
     """注册自动记忆中间件（kind: hook 入口，priority=60 见 SPEC §1）。"""
     _attach_journal_handler()
     cfg = HindsightConfig.from_env()
-    logger.info("hindsight-auto loaded v0.1.12: indicators recall=%s retain=%s",
-                cfg.recall_indicator, cfg.retain_indicator)
+    logger.info("hindsight-auto loaded %s: indicators recall=%s retain=%s",
+                PLUGIN_VERSION, cfg.recall_indicator, cfg.retain_indicator)
     ctx.middleware(HindsightMiddleware(), priority=60)

@@ -205,6 +205,11 @@ _IDENTITY_LRU = 64
 # 运行码形态（真机取证：6 位大写字母数字，Octop 专家卡片码）
 _CODE_RE = re.compile(r"[A-Z0-9]{6}")
 _DN_SYNC_TTL = 60.0
+# 熔断窗（v0.1.13 判据2）：open 60s；30s 起半开探测节流每 15s 一发
+_CIRCUIT_OPEN_WINDOW = 60.0
+_CIRCUIT_HALF_OPEN_AFTER = 30.0
+_CIRCUIT_PROBE_EVERY = 15.0
+PLUGIN_VERSION = "0.1.13"
 _DN_SYNC_MAX = 256
 # D1（v0.1.6）：WebUI 卡片显示名统一框架前缀（bank id 的 octop- 前缀不受影响）
 DISPLAY_PREFIX = "Octop-"
@@ -622,14 +627,55 @@ class HindsightClient:
         self._transport = transport
         self._clients: dict[int, httpx.AsyncClient] = {}
         self._lock = threading.Lock()
-        self._degraded = False  # 401/403 后进入无记忆模式
+        self._degraded = False  # 401/403 auth 闩锁（会话级，重启恢复，SPEC §3 明文）
         self._degrade_logged = False
+        # v0.1.13 熔断状态机：health-open=连接/超时/5xx；404/业务 4xx 不计入
+        self._health_open = False
+        self._health_opened_at = 0.0
+        self._health_last_fail = 0.0
+        self._health_open_calls = 0
+        self._last_probe_at = 0.0
         self._dn_synced: OrderedDict[tuple[str, str], float] = OrderedDict()  # M2: 60s TTL 重发窗（0.1.4 永久集在删库重建下名字哑巴）
         self.pending_retains = 0  # 队列在途计数，供 prefetch_waits_for_retain 消费
 
     @property
     def degraded(self) -> bool:
-        return self._degraded
+        """auth 闩锁或健康熔断（非探测点）→ True；半开探测点放行 → False。"""
+        if self._degraded:
+            return True
+        return self._health_open and self._circuit_retry_after() > 0
+
+    def _circuit_state(self) -> str:
+        """closed | open（闭合窗/节流中） | half_open（探测放行点）。"""
+        if not self._health_open:
+            return "closed"
+        if self._circuit_retry_after() <= 0:
+            return "half_open" if time.time() - self._health_last_fail >= _CIRCUIT_HALF_OPEN_AFTER else "open"
+        return "open"
+
+    def _circuit_retry_after(self) -> float:
+        """熔断窗剩余/下次探测间隔；0=放行（半开探测点/窗已过）。"""
+        if not self._health_open:
+            return 0.0
+        since = time.time() - self._health_last_fail
+        if since >= _CIRCUIT_OPEN_WINDOW:
+            self._health_open = False  # 全窗已过：自动转半开放行
+            return 0.0
+        if since >= _CIRCUIT_HALF_OPEN_AFTER:
+            if time.time() - self._last_probe_at >= _CIRCUIT_PROBE_EVERY - 0.5:
+                return 0.0  # 本窗探测放行
+            return _CIRCUIT_PROBE_EVERY - (time.time() - self._last_probe_at)
+        return _CIRCUIT_HALF_OPEN_AFTER - since
+
+    def circuit_meta(self) -> dict | None:
+        """degraded 元数据（判据 3：工具返回体可观测）。"""
+        if self._degraded:
+            return {"state": "auth", "detail": "credential rejected; restart process to re-probe"}
+        if self._health_open:
+            return {"state": self._circuit_state(),
+                    "opened_at": round(self._health_opened_at, 1),
+                    "retry_after_seconds": round(self._circuit_retry_after(), 1)}
+        return None
 
     def bank_for_agent(self, agent_id: str, agent_name: str | None = None,
                        agent_code: str | None = None) -> str:
@@ -718,6 +764,11 @@ class HindsightClient:
         """401/403→降级；429→退避重试；其余故障→WARN+None。永不抛。"""
         if self._degraded:
             return None
+        retry_after = self._circuit_retry_after()
+        if retry_after > 0:
+            return None  # 熔断窗内快速失败（调用侧以 circuit_meta 呈现）
+        if self._health_open:
+            self._last_probe_at = time.time()  # 半开探测记账（节流）
         attempt = 0
         while True:
             try:
@@ -730,8 +781,9 @@ class HindsightClient:
                     timeout=httpx.Timeout(read_timeout, connect=TIMEOUT_CONNECT, pool=TIMEOUT_CONNECT),
                 )
             except (httpx.HTTPError, OSError, RuntimeError) as exc:
-                # RuntimeError：loop id 复用取回死 loop 的客户端（m4）→ 驱逐该键
+                # 传输层故障（连接/超时/死 loop=m4）→ 计入健康熔断
                 self._evict(loop_key)
+                self._health_fail()
                 logger.warning("hindsight: %s %s failed: %s", method, path, exc)
                 return None
             if resp.status_code in (401, 403):
@@ -746,14 +798,37 @@ class HindsightClient:
                 await asyncio.sleep(backoff[attempt])
                 attempt += 1
                 continue
-            if resp.status_code >= 400:
+            if resp.status_code >= 500:
+                self._health_fail()
                 logger.warning("hindsight: %s %s -> HTTP %d %s", method, path, resp.status_code, resp.text[:200])
                 return None
+            if resp.status_code >= 400:
+                # 404（含 Bank not found）= 业务态，静默降级不计熔断（v0.1.13 判据1）
+                logger.warning("hindsight: %s %s -> HTTP %d %s", method, path, resp.status_code, resp.text[:200])
+                return None
+            self._health_ok()  # 任何到达后端的合法响应（含业务 4xx）= 服务活着
             try:
                 return resp.json()
             except (json.JSONDecodeError, ValueError):
                 logger.warning("hindsight: %s %s returned non-JSON", method, path)
                 return None
+
+    def _health_fail(self) -> None:
+        now = time.time()
+        if not self._health_open:
+            self._health_open = True
+            self._health_opened_at = now
+            self._health_open_calls = 1
+            logger.warning("hindsight: circuit OPEN (transport/5xx failures)")
+        else:
+            self._health_open_calls += 1
+        self._health_last_fail = now
+
+    def _health_ok(self) -> None:
+        if self._health_open:
+            self._health_open = False
+            self._last_probe_at = 0.0
+            logger.info("hindsight: circuit CLOSED after probe (calls_while_open=%d)", self._health_open_calls)
 
     @staticmethod
     def _bank_path(bank_id: str, suffix: str) -> str:

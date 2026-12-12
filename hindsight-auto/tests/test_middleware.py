@@ -1613,3 +1613,33 @@ class TestRecallIdentityV0112:
         src = inspect.getsource(plugin_main.HindsightMiddleware._recall_for)
         assert "resolve_bank(self._last_agent_id" in src
         assert "cfg.bank_id, query" not in src
+
+
+class TestCircuitBannerV0113:
+    async def test_indicator_line_shows_resolved_bank(self, monkeypatch, caplog):
+        import logging
+        """00:22 衍生修复：indicator 行 bank= 显示 resolve 后真值（非 cfg.bank_id）。"""
+        monkeypatch.setenv("HINDSIGHT_RECALL_INDICATOR", "true")
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        cfg = HindsightConfig.from_env()
+        cfg.bank_id_template = "octop-{agent_code}"
+        m = mw(client=client, config=cfg)
+        req, tok = _prod_request([HumanMessage(content="indicator bank 真值")], "S376V5")
+        import logging
+        try:
+            with caplog.at_level(logging.INFO, logger="octop.hindsight.auto"):
+                async def passthru(r):
+                    return r
+                await m.awrap_model_call(req, passthru)
+            lines = [r.getMessage() for r in caplog.records if "👁" in r.getMessage()]
+            assert any("bank=octop-S376V5" in l for l in lines), lines
+        finally:
+            var_child_runnable_config.reset(tok)
+            m._atexit_flush()
+
+    def test_banner_uses_plugin_version(self):
+        import inspect
+        src = inspect.getsource(plugin_main.setup)
+        assert "PLUGIN_VERSION" in src and "v0.1." not in src.split("loaded")[1][:12]

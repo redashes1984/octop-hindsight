@@ -226,3 +226,5 @@ package.
 **Scope**: embedded mode and `llm_*` keys excluded; desktop indicators emulated
 as `👁` log lines (off by default). Run `pytest` inside the package for the
 offline mock-transport suite (32 tests, incl. official-loader integration).
+
+熔断恢复注记（v0.1.13）：后端瞬时故障触发熔断后自动半开探测恢复，工具返回体附 circuit 元数据（state/opened_at/retry_after_seconds）；404 bank 不存在=业务态不计熔断。
