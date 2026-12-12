@@ -42,7 +42,29 @@ from typing import TYPE_CHECKING, Any, Callable
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
-from hindsight_client import HindsightConfig, get_client, strip_query_lines
+try:  # 官方 loader 以包形态加载 entry（loader.py L61-85：__package__=插件模块、
+        # submodule_search_locations=插件目录）——同级模块必须相对导入。v0.1.2 前
+        # 的绝对导入只在测试 sys.path 注入下成立，真机 install 必炸（v0.1.3 修）。
+    from . import hindsight_client as _hc
+except ImportError:  # 裸导入环境（pytest / smoke）：按 __file__ 同目录动态加载，
+    # 复用 sys.modules 里已有实例保证与测试直接 import 的模块态（连接池/降级闩锁）一致。
+    import importlib.util as _ilu
+    import pathlib as _pathlib
+    import sys as _sys
+
+    _mod = _sys.modules.get("hindsight_client")
+    if _mod is None:
+        _spec = _ilu.spec_from_file_location(
+            "hindsight_client", _pathlib.Path(__file__).resolve().parent / "hindsight_client.py"
+        )
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["hindsight_client"] = _mod
+        _spec.loader.exec_module(_mod)
+    _hc = _mod
+
+HindsightConfig = _hc.HindsightConfig
+get_client = _hc.get_client
+strip_query_lines = _hc.strip_query_lines
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest, ToolCallRequest

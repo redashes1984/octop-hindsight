@@ -399,3 +399,59 @@ class TestKeySurfaceV011:
         responses.append(httpx.Response(200, json={"results": []}))
         out = json.loads(await plugin_main.memory_recall("q", budget="high"))
         assert out["budget"] == "high"
+
+
+# ------------------------------------------------- v0.1.3 loader 集成回归（真机 install 离线替身）
+
+HARNESS_SRC = Path("/root/.hermes/workdir/octop_plugin_dev/octop-harness/src")
+_HAS_HARNESS = (HARNESS_SRC / "octop_harness" / "plugins" / "loader.py").is_file()
+pytestmark_loader = pytest.mark.skipif(
+    not _HAS_HARNESS,
+    reason="octop-harness 源码 clone 不在测试机（官方 loader 集成用例需 clone 注入 sys.path）",
+)
+
+
+@ pytestmark_loader
+class TestLoaderIntegration:
+    """星鉴 v0.1.3 打回根因防复发：以官方 load_plugin_dir 真加载入口包。
+
+    0.1.2 及以前 main.py 用绝对导入 `from hindsight_client import …`，
+    官方 loader 的包形态加载（loader.py L61-85）下必现
+    ModuleNotFoundError: No module named 'hindsight_client'（CT111 真机断点 3）。
+    本类=离线替身的"真机 install"，未走此面的绿是假绿。
+    """
+
+    @ pytest.fixture
+    def registry(self):
+        sys.path.insert(0, str(HARNESS_SRC))
+        from octop_harness.plugins.registry import PluginRegistry
+
+        reg = PluginRegistry()
+        reg.clear()
+        yield reg
+        reg.clear()
+        sys.path.remove(str(HARNESS_SRC))
+
+    def test_loader_registers_tools_surface(self, registry, monkeypatch):
+        from octop_harness.plugins.loader import load_plugin_dir
+
+        monkeypatch.setenv("HINDSIGHT_PAGE_CREATE_TOOL", "true")  # 全 6 工具门控放开
+        monkeypatch.delenv("HINDSIGHT_MEMORY_MODE", raising=False)
+        loaded = load_plugin_dir(Path(__file__).resolve().parents[1], install_deps=False)
+        assert loaded.manifest.id == "hindsight-tools"
+        names = sorted(t.name for t in loaded.tools)
+        assert names == sorted([
+            "memory_retain", "memory_recall", "memory_reflect",
+            "memory_pages_list", "memory_page_create", "memory_bank_stats",
+        ]), names
+        assert all(t.config_fields for t in loaded.tools)  # 表单字段随包到位
+        assert [p.manifest.id for p in registry.all_loaded()] == ["hindsight-tools"]
+
+    def test_loaded_entry_relative_import_resolved(self, registry, monkeypatch):
+        """经 loader 加载的 main 模块，其 _hc 即插件目录内模块（相对导入通路）。"""
+        from octop_harness.plugins.loader import load_plugin_dir
+
+        monkeypatch.delenv("HINDSIGHT_MEMORY_MODE", raising=False)
+        load_plugin_dir(Path(__file__).resolve().parents[1], install_deps=False)
+        mod = sys.modules["harness_plugin_hindsight_tools"]
+        assert mod._hc.__file__ == str(Path(__file__).resolve().parents[1] / "hindsight_client.py")

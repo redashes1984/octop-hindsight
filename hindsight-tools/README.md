@@ -154,7 +154,7 @@ export HINDSIGHT_BANK_ID="octop"
 ## 测试
 
 ```bash
-cd hindsight-tools && pytest        # 23 项，全离线 mock httpx
+cd hindsight-tools && pytest        # 32 项，全离线 mock httpx（含官方 loader 集成回归）
 ```
 
 ---
@@ -200,4 +200,4 @@ package.
 
 **Scope**: embedded mode and `llm_*` keys excluded; desktop indicators emulated
 as `👁` log lines (off by default). Run `pytest` inside the package for the
-offline mock-transport suite (23 tests).
+offline mock-transport suite (32 tests, incl. official-loader integration).

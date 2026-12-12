@@ -165,7 +165,7 @@ export HINDSIGHT_API_KEY="<你的组织 key>"       # 2. 云模式；自托管�
 ## 测试
 
 ```bash
-cd hindsight-auto && pytest        # 33 项，全离线 mock
+cd hindsight-auto && pytest         # 45 项，全离线 mock（含官方 loader 集成回归）
 ```
 
 ---
@@ -219,4 +219,4 @@ skip injection/capture. The middleware never raises into the harness.
 conversation content there, so self-host or set `AUTO_RETAIN=false` for
 sensitive environments. No telemetry, no credentials in the package.
 
-Run `pytest` inside the package for the 33-test offline suite.
+Run `pytest` inside the package for the 45-test offline suite (incl. official-loader integration).
