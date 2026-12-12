@@ -404,7 +404,7 @@ def setup(ctx: "PluginContext") -> None:
         root.addHandler(h)
         root.setLevel(logging.INFO)
     cfg = HindsightConfig.from_env()
-    logger.info("hindsight-tools loaded v0.1.11: memory_mode=%s page_tools=%s",
+    logger.info("hindsight-tools loaded v0.1.12: memory_mode=%s page_tools=%s",
                 cfg.memory_mode, cfg.page_tools)
     if cfg.memory_mode == "context":
         # context 态 = 仅自动注入、无显式工具（hindsight-auto 负责注入）

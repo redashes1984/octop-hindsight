@@ -1577,3 +1577,39 @@ class TestLoaderCleanSubprocessV0110:
         assert "No module named" not in r.stderr
         assert "TOOLS []" in r.stdout and "MW 1" in r.stdout, r.stdout + r.stderr
         assert "IDENTITY_FN True" in r.stdout and "ABS_IMPORT_CLEAN True" in r.stdout, r.stdout + r.stderr
+
+
+class TestRecallIdentityV0112:
+    """判据（v0.1.12）：真 WS 形状 model 节点——Runtime 无 .config，身份走 get_config()。"""
+
+    async def test_recall_bank_from_contextvar_config(self, monkeypatch):
+        from hindsight_client import reset_identity_resolver_for_tests
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("HINDSIGHT_BANK_ID", raising=False)
+        reset_identity_resolver_for_tests(db_path="/nonexistent/octop.db")  # 无库=直通形态
+        client = FakeClient(recall_results=[{"text": "m", "tags": []}])
+        cfg = HindsightConfig(bank_id="octop", bank_id_template="octop-{agent_code}")
+        m = mw(client=client, config=cfg)
+        req, tok = _prod_request([HumanMessage(content="读线身份探针")], "S376V5")
+        try:
+            # 被取证证伪的死路径断言：langgraph Runtime 无 .config 字段
+            assert not hasattr(req.runtime, "config")
+            async def passthru(r):
+                return r
+
+            out = await m.awrap_model_call(req, passthru)
+            assert client.recall_calls, "recall 未发出"
+            assert client.recall_calls[0]["bank"] == "octop-S376V5"  # 读线打运行码库
+            assert len(out.messages) == 2  # 注入块到位
+        finally:
+            var_child_runnable_config.reset(tok)
+            reset_identity_resolver_for_tests()
+            m._atexit_flush()
+
+    async def test_recall_line_source_code_gate(self):
+        """no-op patch 防线：recall 调用行禁止 cfg.bank_id 裸全局。"""
+        import inspect
+        src = inspect.getsource(plugin_main.HindsightMiddleware._recall_for)
+        assert "resolve_bank(self._last_agent_id" in src
+        assert "cfg.bank_id, query" not in src

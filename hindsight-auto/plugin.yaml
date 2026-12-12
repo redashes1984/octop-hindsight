@@ -1,5 +1,5 @@
 id: hindsight-auto
-version: 0.1.11
+version: 0.1.12
 name: 自动长期记忆
 description: "Automatic per-turn long-term memory for Octop agents: recall injection before the model call, batched capture after, built-in memory mirroring — Hindsight API (official cloud by default, self-hosted via HINDSIGHT_API_URL). Bilingual docs in README."
 kind: hook

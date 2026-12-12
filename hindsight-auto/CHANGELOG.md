@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.1.12] — 2026-12-12
+读线身份链接通（本系列最后一单，21:20:26/36 真 WS 会话 recall 404 octop 判据驱动）。
+- 根因（CTXPROBE 真形取证，CLI/同 graph-run 形状）：v0.1.11 "读线接身份链"的
+  patch 目标文本与实际代码形态不符（单行 vs 多行签名），replace 静默 no-op——
+  _recall_for 的 recall 调用行一直是 cfg.bank_id 全局。判据纪律第四式入册：
+  **修复代码的 patch 必须带命中断言，且修复路径必须引用自家取证结论**——
+  v0.1.11 取证已白纸黑字：langgraph 1.x Runtime 字段面无 .config，
+  context=None（CTXPROBE 实锤），get_config() 层 1 是唯一通路；而修复实现
+  绕着已证伪的 request.runtime.config 形状写。
+- CTXPROBE 金证据：model 节点 get_config() configurable 完整输出含
+  'agent_id': '56XNNC'（source=cli/octop-cli）——读线与写线同源可行，
+  只差代码真接上。
+- 修复：_recall_for 的 recall 与 _reflect_bank 统一走
+  cfg.resolve_bank(self._last_agent_id, agent_name=cfg.agent_name,
+  agent_code=cfg.agent_code)；_last_agent_id 在 _inject_recall 入口从
+  configurable.agent_id 提取（写线同源，20:49/21:16 实证通路）。
+- 测试 +2：真 ModelRequest（含"runtime 无 .config 字段"证伪断言 + contextvar
+  agent_id=S376V5 形状）→ recall 请求 bank==octop-S376V5；
+  源码门禁（_recall_for 内禁 cfg.bank_id 裸全局 + resolve_bank 在位断言，
+  防 no-op patch 复发）。
+- banner v0.1.12。
+  Recall/reflect read lines now resolve the bank from the same
+  configurable.agent_id source as writes (CTXPROBE-proven shape); patch
+  discipline #4 codified: fix patches carry hit assertions and must cite
+  the project's own field evidence.
+
 ## [0.1.11] — 2026-12-12
 真机三连环判负闭环（v0.1.10 部署后 21:09 WS 会话：recall 404 + mirror/after_model
 双 WARNING 全落全局库）。

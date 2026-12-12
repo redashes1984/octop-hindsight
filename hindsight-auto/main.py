@@ -392,8 +392,13 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
                 return "", 0
             return self._render_block([{"text": text, "type": "reflect"}]), 1
         include = _INCLUDE_BY_METHOD.get(method)
+        # v0.1.12 读线身份链（21:20:26/36 404 根治）：与写线同源 configurable.agent_id
+        #（CTXPROBE 真形取证：graph-run model 节点 get_config() 含 agent_id=运行码；
+        # v0.1.11 的 patch 因 replace 文本不匹配静默 no-op，判据纪律第四式入册）
+        bank = cfg.resolve_bank(self._last_agent_id,
+                                agent_name=cfg.agent_name, agent_code=cfg.agent_code)
         results = await self._client.recall(
-            cfg.bank_id, query, include=include, **self._recall_body()
+            bank, query, include=include, **self._recall_body()
         )
         if results is None:
             return "", 0
@@ -403,7 +408,7 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
     def _reflect_bank(self) -> str:
         """reflect 预取链读库（v0.1.11）：最近 configurable 身份，缺省全局。"""
         cfg = self._config
-        return cfg.resolve_bank(str(self._last_agent_id or ""),
+        return cfg.resolve_bank(self._last_agent_id,
                                 agent_name=cfg.agent_name, agent_code=cfg.agent_code)
 
     async def _inject_recall(self, request: "ModelRequest", *, runtime: Any) -> "ModelRequest":
@@ -792,6 +797,6 @@ def setup(ctx: "PluginContext") -> None:
     """注册自动记忆中间件（kind: hook 入口，priority=60 见 SPEC §1）。"""
     _attach_journal_handler()
     cfg = HindsightConfig.from_env()
-    logger.info("hindsight-auto loaded v0.1.11: indicators recall=%s retain=%s",
+    logger.info("hindsight-auto loaded v0.1.12: indicators recall=%s retain=%s",
                 cfg.recall_indicator, cfg.retain_indicator)
     ctx.middleware(HindsightMiddleware(), priority=60)
