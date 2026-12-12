@@ -135,7 +135,7 @@ export HINDSIGHT_API_KEY="<你的组织 key>"       # 2. 云模式；自托管�
 云端记忆库，敏感环境请务必自托管或设 `AUTO_RETAIN=false`。本插件不收集遥测，
 包内零密钥。
 
-## 正式豁免（v0.1.1，星鉴审计 M2）
+## 正式豁免（复审轮，星鉴审计 M2）
 
 按 SPEC §4 口径逐项披露，非静默缺失：
 
@@ -144,7 +144,7 @@ export HINDSIGHT_API_KEY="<你的组织 key>"       # 2. 云模式；自托管�
 | `trusted_project_dirs` | Hermes 侧用于"受信任目录里的 git 仓库经 `.hindsight/config.toml` 自选 bank"（plugins/hindsight/__init__.py L1821 消费）。Octop 插件配置面=env+按 Agent 表单，`PluginContext` 全 API（octop_harness/plugins/context.py L18-166）无仓库/项目解析点，无消费面 → 概念级豁免。 |
 | `chats` | Hermes 的 per-chat bank 覆盖表（__init__.py L1842：`chats[<id>]` 命中即换 bank）。Octop 插件运行时无 per-chat 配置层（`get_tool_config` 仅 Agent 作用域，plugins/tools.py），等价能力=表单 bank_id 按 Agent 覆盖 + `BANK_ID_TEMPLATE` 按 agent 分库 → 以既有键覆盖场景，键豁免。 |
 | `mode` / `llm_*` / `port_health_grace_timeout` / `idle_timeout` | embedded 形态专属（§4 豁免文句点名），本包恒为 external。 |
-| `timeout` | v0.1.1 已实装为 `HINDSIGHT_TIMEOUT`（Hermes 默认 120s=云慢调用；本包默认 10s 保 §6 定值链语义，云用户调大）。 |
+| `timeout` | 复审轮 已实装为 `HINDSIGHT_TIMEOUT`（Hermes 默认 120s=云慢调用；本包默认 10s 保 §6 定值链语义，云用户调大）。 |
 
 已知代价（m 级披露）：`tags_match=none` 服务端仍全量检索，窗口挤占致命中量缩水；
 `prefetch_waits_for_retain` 只等本地队列（服务端 operation 追踪留 v0.2）；

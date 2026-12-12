@@ -1,4 +1,4 @@
-# octop-hindsight — Hindsight memory plugin for Octop v0.1.3
+# octop-hindsight — Hindsight memory plugin for Octop v0.1.0
 
 Hindsight 长期记忆 × Octop 标准插件（双包：`hindsight-tools` 显式工具面 + `hindsight-auto` 自动召回/落库中间件）。
 Converted from **Hermes hindsight plugin v2.0.0** (plugin.yaml `version: 2.0.0`, upstream `hindsight-integrations/hermes`), to Octop plugin standard with full feature parity (51/55 keys; embedded-mode keys out of scope, formal exemptions recorded in docs/SPEC.md §4.7).

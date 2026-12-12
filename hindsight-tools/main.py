@@ -15,8 +15,8 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 try:  # 官方 loader 以包形态加载 entry（loader.py L61-85：__package__=插件模块、
-        # submodule_search_locations=插件目录）——同级模块必须相对导入。v0.1.2 前
-        # 的绝对导入只在测试 sys.path 注入下成立，真机 install 必炸（v0.1.3 修）。
+        # submodule_search_locations=插件目录）——同级模块必须相对导入。热修轮 前
+        # 的绝对导入只在测试 sys.path 注入下成立，真机 install 必炸（install 修复）。
     from . import hindsight_client as _hc
 except ImportError:  # 裸导入环境（pytest / smoke）：按 __file__ 同目录动态加载，
     # 复用 sys.modules 里已有实例保证与测试直接 import 的模块态（连接池/降级闩锁）一致。

@@ -609,7 +609,7 @@ class TestDistribution:
         assert cfg.api_url == "https://api" + ".hindsight.ai"
 
 
-# ---------------------------------------------------------------- v0.1.1 新增
+# ---------------------------------------------------------------- 审计返工新增
 
 class TestMirrorDiscipline:
     """minor a：镜像线纳入 cron/子专家会话纪律。"""
@@ -721,7 +721,7 @@ class TestKnobsV011:
 
 
 class TestHotfixV012:
-    """v0.1.2 热修单：n1 全等 / n2 计账 / n4 驱逐关闭。"""
+    """热修轮 热修单：n1 全等 / n2 计账 / n4 驱逐关闭。"""
 
     async def test_mirror_cron_optin_content_clean(self):
         """n1 回归位：cron opt-in 时 content 也不得带 [cron] 标记。"""
@@ -798,7 +798,7 @@ class TestHotfixV012:
             hc.reset_pool_for_tests()
 
 
-# ------------------------------------------------- v0.1.3 loader 集成回归（真机 install 离线替身）
+# ------------------------------------------------- loader 集成回归（真机 install 离线替身）
 
 HARNESS_SRC = Path("/root/.hermes/workdir/octop_plugin_dev/octop-harness/src")
 _HAS_HARNESS = (HARNESS_SRC / "octop_harness" / "plugins" / "loader.py").is_file()
@@ -810,9 +810,9 @@ pytestmark_loader = pytest.mark.skipif(
 
 @ pytestmark_loader
 class TestLoaderIntegration:
-    """星鉴 v0.1.3 打回根因防复发：以官方 load_plugin_dir 真加载入口包。
+    """真机 install 打回根因防复发：以官方 load_plugin_dir 真加载入口包。
 
-    0.1.2 及以前 main.py 用绝对导入 `from hindsight_client import …`，
+    早期内部迭代版 main.py 用绝对导入 `from hindsight_client import …`，
     官方 loader 的包形态加载（loader.py L61-85）下必现
     ModuleNotFoundError: No module named 'hindsight_client'（CT111 真机断点 3）。
     本类=离线替身的"真机 install"，未走此面的绿是假绿。
