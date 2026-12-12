@@ -1,5 +1,7 @@
 # hindsight-auto — Octop 自动记忆 hook 插件（Hindsight 后端）
 
+> **版本锚**：由 Hermes hindsight 插件 **v2.0.0**（plugin.yaml `version: 2.0.0`，上游 `hindsight-integrations/hermes`）移植，功能全量对齐（55 键面中 51 实装，4 键豁免见文末豁免节与 docs/SPEC.md §4.7）。
+
 kind: `hook` · priority 60 · 后端：Hindsight API（默认**官方云**
 `https://api.hindsight.ai`，自托管显式设 `HINDSIGHT_API_URL`）。
 功能等价于 Hermes hindsight 插件 2.0.0 的自动记忆线。与 `hindsight-tools`
@@ -169,6 +171,8 @@ cd hindsight-auto && pytest        # 33 项，全离线 mock
 ---
 
 # hindsight-auto (English)
+
+> **Version anchor**: converted from Hermes hindsight plugin **v2.0.0** (upstream `hindsight-integrations/hermes`); full feature parity — 51/55 keys implemented, the rest formally exempted (see exemptions section & docs/SPEC.md §4.7).
 
 Automatic long-term memory for every Octop agent turn — recall injection
 before the model call, batched capture after, built-in-memory mirroring —

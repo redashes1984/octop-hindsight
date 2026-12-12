@@ -1,5 +1,7 @@
 # hindsight-tools — Octop 显式记忆工具插件
 
+> **版本锚**：由 Hermes hindsight 插件 **v2.0.0**（plugin.yaml `version: 2.0.0`，上游 `hindsight-integrations/hermes`）移植，功能全量对齐（55 键面中 51 实装，4 键豁免见文末豁免节与 docs/SPEC.md §4.7）。
+
 kind: `tool` · 后端：Hindsight API（默认**官方云** `https://api.hindsight.ai`，自托管显式设 `HINDSIGHT_API_URL`）。
 功能等价于 Hermes hindsight 插件 2.0.0 的工具面。
 tested with: **Hindsight API 1.3.2 自托管全链实测**（retain/recall/reflect/pages/stats 真后端冒烟）；官方云（api.hindsight.ai）仅验证 DNS 与 `/health`，写读路径未实弹（v0.2 补）。加载验证环境：octop-harness 源码 fixture（Octop 1.0.3b9 线上市场真机加载留 v0.2）。
@@ -158,6 +160,8 @@ cd hindsight-tools && pytest        # 23 项，全离线 mock httpx
 ---
 
 # hindsight-tools (English)
+
+> **Version anchor**: converted from Hermes hindsight plugin **v2.0.0** (upstream `hindsight-integrations/hermes`); full feature parity — 51/55 keys implemented, the rest formally exempted (see exemptions section & docs/SPEC.md §4.7).
 
 Explicit long-term memory tools for Octop agents, backed by the Hindsight API
 (default: **official cloud** `https://api.hindsight.ai`; set `HINDSIGHT_API_URL`
