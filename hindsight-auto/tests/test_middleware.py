@@ -1643,3 +1643,120 @@ class TestCircuitBannerV0113:
         import inspect
         src = inspect.getsource(plugin_main.setup)
         assert "PLUGIN_VERSION" in src and "v0.1." not in src.split("loaded")[1][:12]
+
+
+# ------------------------------------------------- v0.1.16 自补工具面（路 1）
+
+def _ss_request(tools):
+    from langchain.agents.middleware import ModelRequest
+    tok = var_child_runnable_config.set({"configurable": {"thread_id": "ss", "agent_id": "S376V5", "user": "1"}})
+    req = ModelRequest(
+        model=FakeListChatModel(responses=["ok"]),
+        messages=[HumanMessage(content="今天天气不错，随便聊聊")],
+        runtime=Runtime(context=None),
+        tools=list(tools),
+    )
+    return req, tok
+
+
+async def _ss_call(m, req):
+    async def passthru(r):
+        return r
+    return await m.awrap_model_call(req, passthru)
+
+
+def _names(out):
+    return [getattr(t, "name", None) or str(t) for t in (out.tools or [])]
+
+
+MEM5 = {"memory_retain", "memory_recall", "memory_reflect", "memory_pages_list", "memory_bank_stats"}
+
+
+class TestSelfSupplyV0116:
+    def _mw(self, monkeypatch, **cfgkw):
+        monkeypatch.delenv("HINDSIGHT_SELF_SUPPLY_TOOLS", raising=False)
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("HINDSIGHT_BANK_ID", raising=False)
+        cfg = HindsightConfig.from_env()
+        for k, v in cfgkw.items():
+            setattr(cfg, k, v)
+        return mw(client=FakeClient(), config=cfg)
+
+    async def test_gate_stripped_all_gets_five_back(self, monkeypatch):
+        m = self._mw(monkeypatch)
+        req, tok = _ss_request([])  # 门全裁形
+        try:
+            out = await _ss_call(m, req)
+            assert MEM5 <= set(_names(out)), _names(out)
+        finally:
+            var_child_runnable_config.reset(tok)
+
+    async def test_partial_gate_no_duplicate(self, monkeypatch):
+        from langchain_core.tools import StructuredTool
+        official_recall = StructuredTool.from_function(
+            coroutine=lambda **kw: "x", name="memory_recall", description="gate-issued")
+        m = self._mw(monkeypatch)
+        req, tok = _ss_request([official_recall, "some_other_tool"])
+        try:
+            out = await _ss_call(m, req)
+            names = _names(out)
+            assert names.count("memory_recall") == 1
+            got_recall = [t for t in out.tools if getattr(t, "name", None) == "memory_recall"][0]
+            assert got_recall is official_recall  # 门发的实例为准
+            assert MEM5 <= set(names) and "some_other_tool" in names
+        finally:
+            var_child_runnable_config.reset(tok)
+
+    async def test_switch_off_is_v0115(self, monkeypatch):
+        m = self._mw(monkeypatch, self_supply_tools=False)
+        req, tok = _ss_request([])
+        try:
+            out = await _ss_call(m, req)
+            assert not (out.tools or [])  # 完全回退：零补发
+        finally:
+            var_child_runnable_config.reset(tok)
+
+    async def test_page_tools_off_excludes_page_create(self, monkeypatch):
+        m = self._mw(monkeypatch, page_tools=False)
+        req, tok = _ss_request([])
+        try:
+            out = await _ss_call(m, req)
+            assert "memory_page_create" not in _names(out)
+            assert MEM5 <= set(_names(out))  # 5 常驻不受影响
+        finally:
+            var_child_runnable_config.reset(tok)
+
+    async def test_recall_injection_coexists(self, monkeypatch):
+        client = FakeClient(recall_results=[{"text": "m1", "tags": []}])
+        monkeypatch.delenv("OCTOP_HOME", raising=False)
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.delenv("HINDSIGHT_BANK_ID", raising=False)
+        cfg = HindsightConfig.from_env()
+        cfg.bank_id_template = "octop-{agent_code}"
+        cfg.recall_indicator = True
+        m = mw(client=client, config=cfg)
+        req, tok = _ss_request([])
+        try:
+            n0 = len(req.messages)
+            out = await _ss_call(m, req)
+            assert len(out.messages) == n0 + 1  # 召回注入块
+            assert MEM5 <= set(_names(out))     # 工具自补共存
+        finally:
+            var_child_runnable_config.reset(tok)
+
+    async def test_banner_prints_supply_state(self, monkeypatch, caplog):
+        import inspect
+        src = inspect.getsource(plugin_main.setup)
+        assert "self_supply_tools=%s" in src
+
+    async def test_idempotent_second_turn(self, monkeypatch):
+        m = self._mw(monkeypatch)
+        req, tok = _ss_request([])
+        try:
+            out1 = await _ss_call(m, req)
+            n1 = len(out1.tools)
+            out2 = await _ss_call(m, out1)  # 二轮：全在面 → 零变更
+            assert len(out2.tools) == n1
+        finally:
+            var_child_runnable_config.reset(tok)

@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.1.16] — 2026-12-13
+自补工具面（路 1：插件自带白名单，官方中间件 API，零改平台）。
+背景（决策门上下文税）：Octop decision 门（harness middleware/decision.py
+lexical_shortlist→keep_confident）逐轮裁剪长尾工具，用户以全局关门
+(tools:false) 换 5 工具常驻 = 一刀切不可持续。本单实现逐工具粒度：
+门照常裁别家，记忆工具自己保送。
+- auto 包新增共享模块 memory_tools_impl.py：与 tools 包同源的工具函数
+  （hindsight-tools/main.py 抽取，tools 包行为不变）+ build_self_tools()
+  （StructuredTool 5 常驻，page_create 随 page_tools 开关，判据 4 防越门强发）。
+- awrap_model_call 改写点接线 _self_supply_tools：按 name 幂等去重
+  （门已发的实例为准，语义相同不敏感），开关 HINDSIGHT_SELF_SUPPLY_TOOLS
+  默认 true，关闭=完全回退 v0.1.15（逃生阀）；banner 打印状态。
+- 次序实证（判据 3，钉进 memory_tools_impl 模块头）：agent.py L1698-1704
+  docstring + L1810-1811 chain.extend(cfg.middleware)——插件中间件位在
+  decision 门**外层**，append 进门的候选池：纯闲聊轮（门不 scoring=
+  _TurnFilter.tools=None L377 全放行）5 工具常驻；工具意图轮 memory_*
+  参与门评分（字面命中保送）。= 门语义保留（裁别家），非绕门。
+- 判据纪律第七式入册：**门是平台的，工具面是自己的**。
+- 取证注记（第四式复发 x2）：本单接线两次 no-op——awrap 锚点漏 runtime
+  实参形 + init 锚点漏类型注解，均由新测试当场抓获（测试即门禁，
+  silent no-op 零存活）。
+- 测试 +7（auto）：门全裁形补回 5、门部分发去重不双份（门发实例 is 判等）、
+  开关关=零补发（v0.1.15 回归形）、page_tools=false 只补 5、
+  注入块与自补共存、banner 状态行、二轮幂等。
+
+"""Route 1 (self-supply): the plugin rebuilds its own tool surface at the
+middleware rewrite point via the official API, so the platform decision gate
+keeps pruning everyone else's long tail while memory tools stay resident.
+Idempotent by tool name (gate-issued instances win). Escape hatch:
+HINDSIGHT_SELF_SUPPLY_TOOLS=false restores v0.1.15 behavior exactly."""
+
 ## [0.1.15] — 2026-12-13
 错误语义分层（02:33 CNSVXF ACP 三发矩阵定罪：②不存在库被折叠进
 "memory backend unavailable" 笼统文案——熔断面 v0.1.13 修对（返回体无 circuit

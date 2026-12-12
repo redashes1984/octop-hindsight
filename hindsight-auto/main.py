@@ -67,6 +67,12 @@ get_client = _hc.get_client
 get_identity_resolver = _hc.get_identity_resolver
 strip_query_lines = _hc.strip_query_lines
 PLUGIN_VERSION = _hc.PLUGIN_VERSION
+try:  # v0.1.16 自补：共享工具模块（loader 包形态相对导入）
+    from . import memory_tools_impl as _mti
+except ImportError:  # 平铺加载回退（tests sys.path 形态）：impl 内部双兼容自解决
+    import importlib.util as _ilu2, pathlib as _pl2
+    _spec2 = _ilu2.spec_from_file_location("memory_tools_impl", str(_pl2.Path(__file__).parent / "memory_tools_impl.py"))
+    _mti = _ilu2.module_from_spec(_spec2); _spec2.loader.exec_module(_mti)
 
 if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest, ToolCallRequest
@@ -203,6 +209,7 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         self._prefetched: set[str] = set()  # 已后台预取的查询 key（recall_sync=false）
         self._memo: OrderedDict[str, str] = OrderedDict()  # 查询 key → 注入块
         self._last_agent_id: str = ""  # v0.1.11：reflect 预取链身份位
+        self._self_tools: Any = None  # v0.1.16 自补工具缓存（含 page_tools 联动）
         self._state_lock = threading.Lock()
         # writer：专用事件循环 + daemon 线程，承载 asyncio 队列与 atexit flush
         self._loop = asyncio.new_event_loop()
@@ -236,6 +243,13 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
             request = await self._inject_recall(request, runtime=None)
         except Exception:  # pragma: no cover - 永不打断用户回合
             logger.warning("HindsightMiddleware awrap_model_call failed", exc_info=True)
+        # v0.1.16 路 1 自补（第七式）：注入改写点同位追加工具面，方向实证见
+        # memory_tools_impl 模块头（agent.py L1698-1704/L1810-1811：插件中间件在
+        # 门外层，append 进 decision 门候选池；纯闲聊轮门不裁剪 L377=全量放行）
+        try:
+            request = self._self_supply_tools(request)
+        except Exception:  # pragma: no cover
+            logger.warning("HindsightMiddleware self-supply failed", exc_info=True)
         return await handler(request)
 
     def after_model(self, state: Any, runtime: Any) -> None:
@@ -411,6 +425,28 @@ class HindsightMiddleware(AgentMiddleware[Any, Any]):
         cfg = self._config
         return cfg.resolve_bank(self._last_agent_id,
                                 agent_name=cfg.agent_name, agent_code=cfg.agent_code)
+
+    def _self_supply_tools(self, request: "ModelRequest") -> "ModelRequest":
+        """按 name 幂等去重自补（门已发的实例为准）；开关关=完全回退 v0.1.15。"""
+        cfg = self._config
+        if not getattr(cfg, "self_supply_tools", True):
+            return request
+        if self._self_tools is None:
+            try:
+                self._self_tools = _mti.build_self_tools(cfg.page_tools)
+            except Exception as exc:
+                logger.warning("hindsight-auto: self-supply build failed: %s", exc)
+                self._self_tools = []
+        if not self._self_tools:
+            return request
+        def _nm(t):
+            return getattr(t, "name", None) or (t.get("name") if isinstance(t, dict) else str(t))
+        have = {_nm(t) for t in (list(request.tools or []))}
+        missing = [t for t in self._self_tools if _nm(t) not in have]
+        if not missing:
+            return request
+        logger.info("🧰 self-supplied %d memory tools (plugin-layer restore, gate outer)", len(missing))
+        return request.override(tools=list(request.tools or []) + missing)
 
     async def _inject_recall(self, request: "ModelRequest", *, runtime: Any) -> "ModelRequest":
         cfg = self._config
@@ -800,6 +836,6 @@ def setup(ctx: "PluginContext") -> None:
     """注册自动记忆中间件（kind: hook 入口，priority=60 见 SPEC §1）。"""
     _attach_journal_handler()
     cfg = HindsightConfig.from_env()
-    logger.info("hindsight-auto loaded %s: indicators recall=%s retain=%s",
-                PLUGIN_VERSION, cfg.recall_indicator, cfg.retain_indicator)
+    logger.info("hindsight-auto loaded %s: indicators recall=%s retain=%s self_supply_tools=%s",
+                PLUGIN_VERSION, cfg.recall_indicator, cfg.retain_indicator, cfg.self_supply_tools)
     ctx.middleware(HindsightMiddleware(), priority=60)

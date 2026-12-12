@@ -209,7 +209,7 @@ _DN_SYNC_TTL = 60.0
 _CIRCUIT_OPEN_WINDOW = 60.0
 _CIRCUIT_HALF_OPEN_AFTER = 30.0
 _CIRCUIT_PROBE_EVERY = 15.0
-PLUGIN_VERSION = "0.1.15"
+PLUGIN_VERSION = "0.1.16"
 
 
 def _detail_of(resp) -> str:
@@ -477,6 +477,7 @@ class HindsightConfig:
     retain_indicator: bool = False
     # 页面工具（§4.1）
     page_tools: bool = True
+    self_supply_tools: bool = True  # v0.1.16 路 1：auto 包自补记忆工具面（门照常裁别家）
     page_create_tool: bool = False
 
     def resolve_bank(self, agent_id: str | None = None, explicit: str | None = None,
